@@ -1,0 +1,22 @@
+mod app;
+
+fn main() -> eframe::Result {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("Rust Encoder {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("Rust Encoder")
+            // Open wide enough for the three-pane workspace layout (the
+            // narrow single-column layout only kicks in under 1250 px).
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([740.0, 550.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Rust Encoder",
+        options,
+        Box::new(|_creation_context| Ok(Box::new(app::EncoderApp::new()))),
+    )
+}
