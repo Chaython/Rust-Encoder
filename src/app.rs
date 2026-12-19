@@ -2878,8 +2878,19 @@ impl EncoderApp {
     }
 
     fn footer_ui(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
+        // Shutter status bar: STATUS_BAR fill (#232328) with a 1px WINDOW_BORDER
+        // (#2D2D2D) top band, ~22 px tall. All functional info is kept unchanged.
+        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 22.0));
+        ui.painter().rect_filled(rect, 0.0, shutter_theme::STATUS_BAR);
+        ui.painter().line_segment(
+            [rect.left_top(), rect.right_top()],
+            egui::Stroke::new(1.0, shutter_theme::WINDOW_BORDER),
+        );
+        ui.allocate_ui_with_layout(
+            rect.size(),
+            egui::Layout::top_down(egui::Align::Center),
+            |inner| {
+                inner.horizontal_wrapped(|ui| {
             let pending = self.jobs.iter().any(|j| j.status.is_pending());
             if ui.add_enabled(pending && !self.process_queue, egui::Button::new(
                 if self.current.is_some() { "Resume after current" } else { "▶ Start function" }
@@ -2901,18 +2912,19 @@ impl EncoderApp {
         if let Some(running) = &self.current
             && let Some(job) = self.jobs.iter().find(|j| j.id == running.id)
         {
-            ui.horizontal_wrapped(|ui| {
+            inner.horizontal_wrapped(|ui| {
                 ui.small(format!("Progress status: {}", job.status.label()));
                 if !job.speed.is_empty() {
                     ui.small(format!("{} · {:.1}s", job.speed, job.elapsed_sec));
                 }
             });
         } else {
-            ui.small(if self.process_queue { "Preparing queue…" } else { "No encoding running" });
+            inner.small(if self.process_queue { "Preparing queue…" } else { "No encoding running" });
         }
         if !self.notice.is_empty() {
-            ui.colored_label(egui::Color32::LIGHT_RED, &self.notice);
+            inner.colored_label(egui::Color32::LIGHT_RED, &self.notice);
         }
+            });
     }
 }
 
