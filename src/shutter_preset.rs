@@ -45,11 +45,22 @@ pub fn import_xml(xml: &str, base: &Settings) -> Result<ImportResult, String> {
             .ok_or("Shutter preset is missing Settings")?
     };
     let mut values = HashMap::new();
-    for component in settings_node.descendants().filter(|n| n.has_tag_name("Component")) {
-        let child = |name| component.children().find(|c| c.has_tag_name(name))
-            .and_then(|c| c.text()).map(str::trim);
-        if let (Some(name), Some(value)) = (child("Name"), child("Value")) {
-            values.insert(name.to_owned(), value.to_owned());
+    let mut collect_components = |node: &roxmltree::Node| {
+        for component in node.descendants().filter(|n| n.has_tag_name("Component")) {
+            let child = |name| component.children().find(|c| c.has_tag_name(name))
+                .and_then(|c| c.text()).map(str::trim);
+            if let (Some(name), Some(value)) = (child("Name"), child("Value")) {
+                values.insert(name.to_owned(), value.to_owned());
+            }
+        }
+    };
+    collect_components(&settings_node);
+    // The watermark path and position are saved in a sibling <Watermark>
+    // section under <Shutter>, not inside <Settings>, so read it too when
+    // the document uses the Shutter wrapper.
+    if !is_settings {
+        if let Some(watermark_node) = root.children().find(|child| child.has_tag_name("Watermark")) {
+            collect_components(&watermark_node);
         }
     }
     if values.is_empty() { return Err("No Shutter Encoder components found".into()); }
@@ -380,6 +391,60 @@ pub fn import_xml(xml: &str, base: &Settings) -> Result<ImportResult, String> {
             _ => skipped.push(format!("Unsupported thread count: {value}")),
         }
     }
+    // Shutter's watermark: the checkbox gates the feature; the image path and
+    // 9-position grid are stored in the sibling <Watermark> section, while
+    // size (percent) and opacity (1-100) are saved under <Settings>.
+    // All map 1:1 to Rust's watermark fields.
+    if get("caseAddWatermark") == Some("true") {
+        if let Some(path) = get("watermarkFile") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                settings.watermark_path = trimmed.to_owned();
+                applied.push(format!("Watermark path: {trimmed}"));
+            } else {
+                skipped.push("Watermark enabled but no image path saved".into());
+            }
+        }
+        if let Some(pos) = get("watermarkPreset") {
+            let position = match pos.trim() {
+                "watermarkTopLeft" => Some(0),
+                "watermarkTop" => Some(1),
+                "watermarkTopRight" => Some(2),
+                "watermarkLeft" => Some(3),
+                "watermarkCenter" => Some(4),
+                "watermarkRight" => Some(5),
+                "watermarkBottomLeft" => Some(6),
+                "watermarkBottom" => Some(7),
+                "watermarkBottomRight" => Some(8),
+                other => {
+                    skipped.push(format!("Unrecognized watermark position: {other}"));
+                    None
+                }
+            };
+            if let Some(p) = position {
+                settings.watermark_position = p;
+                applied.push(format!("Watermark position: {p}"));
+            }
+        }
+    }
+    if let Some(value) = get("textWatermarkSize") {
+        match value.trim().parse::<u8>() {
+            Ok(pct) if (1..=100).contains(&pct) => {
+                settings.watermark_scale_percent = pct;
+                applied.push(format!("Watermark scale: {pct}%"));
+            }
+            _ => skipped.push(format!("Unsupported watermark scale: {value}")),
+        }
+    }
+    if let Some(value) = get("textWatermarkOpacity") {
+        match value.trim().parse::<u8>() {
+            Ok(pct) if (1..=100).contains(&pct) => {
+                settings.watermark_opacity = pct;
+                applied.push(format!("Watermark opacity: {pct}%"));
+            }
+            _ => skipped.push(format!("Unsupported watermark opacity: {value}")),
+        }
+    }
     // Catch additional non-checkbox features that are explicitly enabled but
     // have no equivalent yet. Saved Swing snapshots include disabled controls
     // and selected UI defaults; only active values should trigger warnings.
@@ -404,7 +469,7 @@ pub fn import_xml(xml: &str, base: &Settings) -> Result<ImportResult, String> {
         "caseRotate", "caseMiror", "caseChangeAudioCodec", "caseAudioOffset",
         "caseVideoFadeIn", "caseAudioFadeIn", "caseVideoFadeOut", "caseAudioFadeOut",
         "caseLimiter", "caseDetails", "caseAddGrain",
-        "caseDenoise", "caseSmoothExposure", "caseMixAudio", "caseSplitAudio",
+        "caseDenoise", "caseSmoothExposure", "caseMixAudio", "caseSplitAudio", "caseAddWatermark",
     ];
     for component in settings_node.descendants().filter(|n| n.has_tag_name("Component")) {
         let child = |tag| component.children().find(|c| c.has_tag_name(tag))
@@ -769,4 +834,104 @@ mod tests {
         assert_eq!(result.settings.encoder_threads, 4);
         assert!(result.skipped.is_empty());
     }
+
+    #[test]
+    fn imports_watermark_path_position_scale_and_opacity() {
+        let xml = r#"<Shutter>
+            <Settings>
+                <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+                <Component><Type>JCheckBox</Type><Name>caseAddWatermark</Name><Value>true</Value></Component>
+                <Component><Name>textWatermarkSize</Name><Value>50</Value></Component>
+                <Component><Name>textWatermarkOpacity</Name><Value>75</Value></Component>
+            </Settings>
+            <Watermark>
+                <Component><Name>watermarkFile</Name><Value>/path/to/logo.png</Value></Component>
+                <Component><Name>watermarkPreset</Name><Value>watermarkCenter</Value></Component>
+            </Watermark>
+        </Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.watermark_path, "/path/to/logo.png");
+        assert_eq!(result.settings.watermark_position, 4);
+        assert_eq!(result.settings.watermark_scale_percent, 50);
+        assert_eq!(result.settings.watermark_opacity, 75);
+        assert!(result.applied.iter().any(|s| s.contains("Watermark path")));
+        assert!(result.applied.iter().any(|s| s.contains("Watermark position: 4")));
+        assert!(result.applied.iter().any(|s| s.contains("Watermark scale: 50%")));
+        assert!(result.applied.iter().any(|s| s.contains("Watermark opacity: 75%")));
+        assert!(result.skipped.is_empty());
+    }
+
+    #[test]
+    fn reports_unrecognized_watermark_position() {
+        let xml = r#"<Shutter>
+            <Settings>
+                <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+                <Component><Type>JCheckBox</Type><Name>caseAddWatermark</Name><Value>true</Value></Component>
+            </Settings>
+            <Watermark>
+                <Component><Name>watermarkFile</Name><Value>/path/to/logo.png</Value></Component>
+                <Component><Name>watermarkPreset</Name><Value>watermarkInvalid</Value></Component>
+            </Watermark>
+        </Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.watermark_path, "/path/to/logo.png");
+        assert_eq!(result.settings.watermark_position, 8);
+        assert!(result.skipped.iter().any(|s| s.contains("Unrecognized watermark position")));
+    }
+
+    #[test]
+    fn skips_watermark_when_checkbox_disabled() {
+        let xml = r#"<Shutter>
+            <Settings>
+                <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+                <Component><Type>JCheckBox</Type><Name>caseAddWatermark</Name><Value>false</Value></Component>
+            </Settings>
+            <Watermark>
+                <Component><Name>watermarkFile</Name><Value>/path/to/logo.png</Value></Component>
+                <Component><Name>watermarkPreset</Name><Value>watermarkCenter</Value></Component>
+            </Watermark>
+        </Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.watermark_path, "");
+        assert_eq!(result.settings.watermark_position, 8);
+    }
+
+    #[test]
+    fn skips_watermark_scale_out_of_range() {
+        let xml = r#"<Shutter>
+            <Settings>
+                <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+                <Component><Type>JCheckBox</Type><Name>caseAddWatermark</Name><Value>true</Value></Component>
+                <Component><Name>textWatermarkSize</Name><Value>150</Value></Component>
+            </Settings>
+            <Watermark>
+                <Component><Name>watermarkFile</Name><Value>/path/to/logo.png</Value></Component>
+                <Component><Name>watermarkPreset</Name><Value>watermarkTopLeft</Value></Component>
+            </Watermark>
+        </Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.watermark_path, "/path/to/logo.png");
+        assert_eq!(result.settings.watermark_position, 0);
+        assert_eq!(result.settings.watermark_scale_percent, 20);
+        assert!(result.skipped.iter().any(|s| s.contains("Unsupported watermark scale")));
+    }
+
+    #[test]
+    fn imports_watermark_from_flat_settings_section() {
+        let xml = r#"<Settings>
+            <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseAddWatermark</Name><Value>true</Value></Component>
+            <Component><Name>watermarkFile</Name><Value>/path/to/logo.png</Value></Component>
+            <Component><Name>watermarkPreset</Name><Value>watermarkBottomRight</Value></Component>
+            <Component><Name>textWatermarkSize</Name><Value>30</Value></Component>
+            <Component><Name>textWatermarkOpacity</Name><Value>90</Value></Component>
+        </Settings>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.watermark_path, "/path/to/logo.png");
+        assert_eq!(result.settings.watermark_position, 8);
+        assert_eq!(result.settings.watermark_scale_percent, 30);
+        assert_eq!(result.settings.watermark_opacity, 90);
+        assert!(result.skipped.is_empty());
+    }
+
 }
