@@ -369,6 +369,17 @@ pub fn import_xml(xml: &str, base: &Settings) -> Result<ImportResult, String> {
     if get("caseMixAudio") == Some("true") {
         skipped.push("caseMixAudio: set Channel remix gains manually".into());
     }
+    // Shutter's thread count maps directly to FFmpeg's -threads; 0 means
+    // automatic. The value is clamped to u8, matching our Settings type.
+    if let Some(value) = get("txtThreads") {
+        match value.trim().parse::<u32>() {
+            Ok(n) if n <= u8::MAX as u32 => {
+                settings.encoder_threads = n as u8;
+                applied.push(format!("Encoder threads: {n}"));
+            }
+            _ => skipped.push(format!("Unsupported thread count: {value}")),
+        }
+    }
     // Catch additional non-checkbox features that are explicitly enabled but
     // have no equivalent yet. Saved Swing snapshots include disabled controls
     // and selected UI defaults; only active values should trigger warnings.
@@ -678,5 +689,84 @@ mod tests {
         let xml = "<Settings><Component><Name>comboFonctions</Name><Value>H.266</Value></Component></Settings>";
         assert!(import_xml(xml, &Settings::default()).is_err());
         assert!(import_xml("<!DOCTYPE a [<!ENTITY x SYSTEM 'file:///tmp/x'>]><a/>", &Settings::default()).is_err());
+    }
+
+    #[test]
+    fn maps_shutter_thread_count_to_encoder_threads() {
+        let xml = r#"<Shutter><Settings>
+            <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+            <Component><Name>txtThreads</Name><Value>8</Value></Component>
+        </Settings></Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.encoder_threads, 8);
+        assert!(result.applied.iter().any(|s| s.contains("Encoder threads: 8")));
+    }
+
+    #[test]
+    fn accepts_zero_thread_count_as_automatic() {
+        let xml = r#"<Shutter><Settings>
+            <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+            <Component><Name>txtThreads</Name><Value>0</Value></Component>
+        </Settings></Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.encoder_threads, 0);
+    }
+
+    #[test]
+    fn rejects_out_of_range_thread_count() {
+        let xml = r#"<Shutter><Settings>
+            <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+            <Component><Name>txtThreads</Name><Value>999</Value></Component>
+        </Settings></Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.encoder_threads, 0);
+        assert!(result.skipped.iter().any(|s| s.contains("Unsupported thread count")));
+    }
+
+    #[test]
+    fn accepts_normalization_targets_within_supported_range() {
+        let xml = |target: &str| format!(
+            "<Shutter><Settings><Component><Name>comboFonctions</Name><Value>H.264</Value></Component><Component><Name>caseNormalizeAudio</Name><Value>true</Value></Component><Component><Name>comboNormalizeAudio</Name><Value>{target}</Value></Component></Settings></Shutter>");
+        // Java's UI low edge (-30 LUFS) is within the supported range.
+        let low = import_xml(&xml("-30 LUFS"), &Settings::default()).unwrap();
+        assert!(low.settings.normalize_audio);
+        assert_eq!(low.settings.normalization_target_lufs, -30);
+        // Rust's supported high edge (-5 LUFS).
+        let high = import_xml(&xml("-5 LUFS"), &Settings::default()).unwrap();
+        assert!(high.settings.normalize_audio);
+        assert_eq!(high.settings.normalization_target_lufs, -5);
+    }
+
+    #[test]
+    fn imports_a_full_preset_with_many_mapped_settings() {
+        let xml = r#"<Shutter><Settings>
+            <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseFastStart</Name><Value>true</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseGOP</Name><Value>true</Value></Component>
+            <Component><Name>gopSize</Name><Value>48</Value></Component>
+            <Component><Name>debitVideo</Name><Value>2500</Value></Component>
+            <Component><Name>maximumBitrate</Name><Value>4000</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseNormalizeAudio</Name><Value>true</Value></Component>
+            <Component><Name>comboNormalizeAudio</Name><Value>-16 LUFS</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseMiror</Name><Value>true</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseRotate</Name><Value>true</Value></Component>
+            <Component><Name>comboRotate</Name><Value>90</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseForcerDesentrelacement</Name><Value>true</Value></Component>
+            <Component><Name>txtThreads</Name><Value>4</Value></Component>
+        </Settings></Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.preset, Preset::H264);
+        assert!(result.settings.faststart);
+        assert_eq!(result.settings.keyframe_interval, 48);
+        assert!(result.settings.use_video_bitrate);
+        assert_eq!(result.settings.video_bitrate_kbps, 2500);
+        assert_eq!(result.settings.max_video_bitrate_kbps, 4000);
+        assert!(result.settings.normalize_audio);
+        assert_eq!(result.settings.normalization_target_lufs, -16);
+        assert!(result.settings.flip_horizontal);
+        assert_eq!(result.settings.rotate_degrees, 90);
+        assert!(result.settings.deinterlace);
+        assert_eq!(result.settings.encoder_threads, 4);
+        assert!(result.skipped.is_empty());
     }
 }
