@@ -1932,10 +1932,12 @@ impl EncoderApp {
         ui.heading("Encoding settings");
 
 
-        egui::CollapsingHeader::new("Image / codec")
+        egui::CollapsingHeader::new(egui::RichText::new("Image / codec").color(shutter_theme::EBEBF0))
             .default_open(true)
+            .show_background(true)
             .show(ui, |ui| {
-                if self.settings.preset.video() {
+                shutter_theme::section_body(ui, |ui| {
+                    if self.settings.preset.video() {
                     if matches!(self.settings.preset, Preset::ProRes | Preset::Dnxhr) {
                         ui.small("Professional editing codec: profile controls quality.");
                     } else {
@@ -2074,12 +2076,15 @@ impl EncoderApp {
                 } else {
                     ui.small("Audio-only output; video streams will be excluded.");
                 }
+                });
             });
 
-        egui::CollapsingHeader::new("Encoding speed / performance")
+        egui::CollapsingHeader::new(egui::RichText::new("Encoding speed / performance").color(shutter_theme::EBEBF0))
             .default_open(true)
+            .show_background(true)
             .show(ui, |ui| {
-                if self.settings.preset.video() {
+                shutter_theme::section_body(ui, |ui| {
+                    if self.settings.preset.video() {
                     if self.settings.hardware_encoder == HardwareEncoder::Nvenc {
                         ui.label("NVENC preset (Fast P1 / Balanced P4 / Quality P7)");
                     } else if self.settings.hardware_encoder == HardwareEncoder::Amf {
@@ -2136,12 +2141,15 @@ impl EncoderApp {
                 } else {
                     ui.small("Only applies when video is re-encoded.");
                 }
+                });
             });
 
-        egui::CollapsingHeader::new("Audio settings")
+        egui::CollapsingHeader::new(egui::RichText::new("Audio settings").color(shutter_theme::EBEBF0))
             .default_open(true)
+            .show_background(true)
             .show(ui, |ui| {
-                if matches!(self.settings.preset, Preset::H264 | Preset::H265 | Preset::Av1 | Preset::Mp3 | Preset::Aac | Preset::Opus) {
+                shutter_theme::section_body(ui, |ui| {
+                    if matches!(self.settings.preset, Preset::H264 | Preset::H265 | Preset::Av1 | Preset::Mp3 | Preset::Aac | Preset::Opus) {
                     ui.label("Audio bitrate (kb/s)");
                     changed |= ui.add(egui::Slider::new(&mut self.settings.audio_bitrate_kbps, 32..=512)).changed();
                 }
@@ -2248,12 +2256,15 @@ impl EncoderApp {
                 } else {
                     ui.small("Audio is copied without processing.");
                 }
+                });
             });
 
-        egui::CollapsingHeader::new("Video filters / image tools")
+        egui::CollapsingHeader::new(egui::RichText::new("Video filters / image tools").color(shutter_theme::EBEBF0))
             .default_open(false)
+            .show_background(true)
             .show(ui, |ui| {
-                if self.settings.preset.video() {
+                shutter_theme::section_body(ui, |ui| {
+                    if self.settings.preset.video() {
                     ui.checkbox(&mut self.settings.image_sequence_import,
                         "Import numbered frames as one video");
                     if self.settings.image_sequence_import {
@@ -2488,12 +2499,15 @@ impl EncoderApp {
                         changed = true;
                     }
                 }
+                });
             });
 
-        egui::CollapsingHeader::new("Stream mapping / subtitles")
+        egui::CollapsingHeader::new(egui::RichText::new("Stream mapping / subtitles").color(shutter_theme::EBEBF0))
             .default_open(false)
+            .show_background(true)
             .show(ui, |ui| {
-                let selected_info = self.jobs.iter()
+                shutter_theme::section_body(ui, |ui| {
+                    let selected_info = self.jobs.iter()
                     .find(|j| Some(j.id) == self.selected_job).and_then(|j| j.media.as_ref());
                 if self.settings.preset.video() || matches!(self.settings.preset,
                     Preset::VideoOnly | Preset::FrameMd5 | Preset::PngStill | Preset::JpegStill |
@@ -2710,12 +2724,15 @@ impl EncoderApp {
                     }
                     ui.small("MKV rewrap copies every stream, chapter and attachment.");
                 }
+                });
             });
 
-        egui::CollapsingHeader::new("Hardware encoder")
+        egui::CollapsingHeader::new(egui::RichText::new("Hardware encoder").color(shutter_theme::EBEBF0))
             .default_open(false)
+            .show_background(true)
             .show(ui, |ui| {
-                if matches!(self.settings.preset, Preset::H264 | Preset::H265) {
+                shutter_theme::section_body(ui, |ui| {
+                    if matches!(self.settings.preset, Preset::H264 | Preset::H265) {
                     ui.horizontal(|ui| {
                         if self.hardware_scanning {
                             ui.spinner(); ui.small("Testing hardware encoders…");
@@ -2747,12 +2764,15 @@ impl EncoderApp {
                         });
                     ui.small("Hardware choices are enabled only after FFmpeg completes a real one-frame encode with the installed driver. Scan runs in the background.");
                 } else { ui.small("Hardware selection currently supports H.264 and H.265 functions."); }
+                });
             });
 
-        egui::CollapsingHeader::new("Cut / trim")
+        egui::CollapsingHeader::new(egui::RichText::new("Cut / trim").color(shutter_theme::EBEBF0))
             .default_open(true)
+            .show_background(true)
             .show(ui, |ui| {
-                if let Some((start, end)) = self.jobs.iter()
+                shutter_theme::section_body(ui, |ui| {
+                    if let Some((start, end)) = self.jobs.iter()
                     .find(|j| Some(j.id) == self.selected_job).and_then(|j| j.trim_override) {
                     ui.small(format!("Selected queued cut has fixed trim: {:.3}–{:.3}s. These global fields affect future clips.", start, end));
                 }
@@ -2774,12 +2794,15 @@ impl EncoderApp {
                 if matches!(self.settings.preset, Preset::RemuxMkv | Preset::RemuxMp4 | Preset::RemuxMov | Preset::VideoOnly) {
                     ui.small("Stream-copy trims are keyframe-inexact.");
                 }
+                });
             });
 
-        egui::CollapsingHeader::new("Output destination")
+        egui::CollapsingHeader::new(egui::RichText::new("Output destination").color(shutter_theme::EBEBF0))
             .default_open(true)
+            .show_background(true)
             .show(ui, |ui| {
-                ui.label("Output folder (blank = beside original)");
+                shutter_theme::section_body(ui, |ui| {
+                    ui.label("Output folder (blank = beside original)");
                 changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.output_dir)
                     .desired_width(ui.available_width())).changed();
                 ui.horizontal_wrapped(|ui| {
@@ -2821,13 +2844,16 @@ impl EncoderApp {
                     });
                     ui.small("New files join the queue once their size is stable across two scans. Avoid pointing the output folder and the watch folder at the same place.");
                 }
+                });
                 ui.small("An existing output file is not overwritten.");
             });
 
-        egui::CollapsingHeader::new("External tools")
+        egui::CollapsingHeader::new(egui::RichText::new("External tools").color(shutter_theme::EBEBF0))
             .default_open(false)
+            .show_background(true)
             .show(ui, |ui| {
-                ui.small("Use a full path or leave blank to discover executables beside this app, then in PATH.");
+                shutter_theme::section_body(ui, |ui| {
+                    ui.small("Use a full path or leave blank to discover executables beside this app, then in PATH.");
                 ui.label("FFmpeg executable");
                 changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.ffmpeg_path)
                     .desired_width(ui.available_width())).changed();
@@ -2841,6 +2867,7 @@ impl EncoderApp {
                 ui.label("yt-dlp executable (optional for URL downloads)");
                 changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.ytdlp_path)
                     .desired_width(ui.available_width())).changed();
+                });
             });
 
         ui.separator();
