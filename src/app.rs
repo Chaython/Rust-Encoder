@@ -1005,10 +1005,17 @@ impl EncoderApp {
 
     fn header_ui(&mut self, ui: &mut egui::Ui) {
         self.dependencies_ui(ui);
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("Rust Encoder");
-            ui.label("Media encoder");
-            ui.separator();
+        // Shutter-style top bar: STATUS_BAR (#232328) fill with a 1 px
+        // WINDOW_BORDER (#2D2D2D) line on top and bottom (~6 px padding).
+        let band = egui::Frame::NONE
+            .fill(shutter_theme::STATUS_BAR)
+            .inner_margin(egui::Margin::symmetric(10, 6));
+        let band_resp = band.show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Rust Encoder").strong().color(shutter_theme::C225).size(20.0));
+                ui.label(egui::RichText::new("Media encoder").small());
+                ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).small().color(shutter_theme::C120));
+                ui.separator();
             if ui.button("Save profile…").clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Rust Encoder profile", &["json"])
@@ -1071,7 +1078,17 @@ impl EncoderApp {
                 self.settings.workspace_right_fraction = 0.29;
                 self.mark_settings_changed();
             }
+            });
         });
+        let band_rect = band_resp.response.rect;
+        ui.painter().line_segment(
+            [band_rect.left_top(), band_rect.right_top()],
+            egui::Stroke::new(1.0, shutter_theme::WINDOW_BORDER),
+        );
+        ui.painter().line_segment(
+            [band_rect.left_bottom(), band_rect.right_bottom()],
+            egui::Stroke::new(1.0, shutter_theme::WINDOW_BORDER),
+        );
         ui.separator();
     }
 
