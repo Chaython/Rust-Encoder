@@ -1302,8 +1302,9 @@ fn image_sequence_import_combines_frames_to_video() {
         "format=duration:stream=avg_frame_rate,nb_read_frames", "-of", "csv=p=0",
     ]).arg(&output).output().unwrap();
     let details = String::from_utf8_lossy(&probe.stdout);
-    // ffprobe separates the stream block from the format block with a newline.
-    let flattened = details.trim().replace('\n', ",");
+    // ffprobe separates the stream block from the format block with a newline;
+    // on Windows those are CRLF, so strip carriage returns before splitting.
+    let flattened = details.trim().replace("\r\n", "\n").replace('\r', "").replace('\n', ",");
     let values: Vec<&str> = flattened.split(',').collect();
     // ffprobe prints stream entries (rate, frames) before the format duration.
     assert_eq!(values.first().copied().unwrap_or_default(), "6/1",
