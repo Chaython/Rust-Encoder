@@ -1,5 +1,6 @@
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui;
+use crate::shutter_theme;
 use serde::{Deserialize, Serialize};
 use rust_encoder::{
     encode::{self, Event},
@@ -3128,8 +3129,7 @@ impl eframe::App for EncoderApp {
         let dropped_files: Vec<PathBuf> = ui.ctx().input(|input| input.raw.dropped_files.iter()
             .map(|file| file.path().to_path_buf()).collect());
         if !dropped_files.is_empty() { self.add_files(dropped_files); }
-        ui.ctx().set_visuals(if self.settings.dark_theme { egui::Visuals::dark() }
-            else { egui::Visuals::light() });
+        shutter_theme::apply(ui.ctx(), self.settings.dark_theme);
 
         self.tick_playback();
         // Shutter-inspired wide workspace: queue/function | preview | settings.

@@ -9,3 +9,4 @@ pub mod audio_preview;
 pub mod dependencies;
 pub mod hardware;
 pub mod shutter_preset;
+pub mod shutter_theme;

@@ -1,4 +1,5 @@
 mod app;
+mod shutter_theme;
 
 fn main() -> eframe::Result {
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
