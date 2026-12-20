@@ -3,7 +3,8 @@
 ## Repo layout (FINAL as of 2026-12-20 ~7:50)
 - Single branch: main (= parity codebase). parity-december-20261220 DELETED (remote+local).
 - main tip = 23010a6 merge commit ("Merge December parity work (v1.0.0) into main");
-  tree == parity tree exactly, except .github/FUNDING.yml + FUNDING.yml kept (donation info).
+  tree == parity codebase exactly (plus GOAL-STATE.md docs). The two FUNDING.yml
+  files were removed 2026-12-20 — funding uses the user's profile-level defaults.
 - main's original 232-commit history preserved underneath (merge --allow-unrelated-histories);
   dead flat-layout files from old main removed in the merge; old content stays in history.
 - Tag v1.0.0 -> c81a8ae, reachable from main ✓. Release: 
