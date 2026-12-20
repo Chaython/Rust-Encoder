@@ -1130,6 +1130,13 @@ impl EncoderApp {
         let band = egui::Frame::NONE
             .fill(shutter_theme::STATUS_BAR)
             .inner_margin(egui::Margin::symmetric(10, 6));
+        // The whole band is the window drag region (Shutter drags from anywhere
+        // on the title bar). Capture its extents here; the drag widget is
+        // allocated inside, BEFORE the right-hand controls, so egui's
+        // topmost-wins hit testing ("In tie, pick last") keeps the buttons
+        // clickable while the rest of the band moves the window.
+        let band_left = ui.cursor().min.x;
+        let band_right = ui.available_rect_before_wrap().right();
         let band_resp = band.show(ui, |ui| {
             ui.horizontal(|ui| {
                 // Title group: labels only, so the drag region behind it
@@ -1145,10 +1152,16 @@ impl EncoderApp {
                 ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).small().color(shutter_theme::C120));
                 ui.separator();
                 });
-                // Dragging the title area moves the undecorated window.
+                // Dragging anywhere on the title band moves the undecorated
+                // window (double-click toggles maximize). The title labels are
+                // non-interactive, so presses reach this region behind them.
+                let row = title_group.response.rect;
                 shutter_theme::drag_region(
                     ui,
-                    title_group.response.rect,
+                    egui::Rect::from_min_max(
+                        egui::pos2(band_left, row.top() - 6.0),
+                        egui::pos2(band_right, row.bottom() + 6.0),
+                    ),
                     ui.id().with("titlebar-drag"),
                 );
                 // Dependency status shares the row with the title.
