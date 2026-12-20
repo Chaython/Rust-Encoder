@@ -146,7 +146,19 @@ more containers MXF/AVI/TS for rewrap, GPU capability matrix, two-pass AV1, ...)
 - 'Find other bugs' is iterative: next candidates -> scan let _ = io-swallow sites,
   UI-path unwraps, preview-cache edge cases (job switch during prefetch in flight).
 
-## Prior goal history (abbreviated)
+- Round 3: systematic bug sweep — ZERO new bugs. (a) app.rs: 31 unwraps, all in
+  tests; UI path uses let-else throughout. (b) production expect/panic sites all
+  provably safe: hardware.rs codec() expect is total at its call site (loop pins
+  H264/H265, all 4 encoders mapped); dependencies.rs expect is in #[cfg(test)].
+  (c) cargo clippy --all-targets: only style lints (collapsible if x15, field-reassign
+  x15), no bug-class lints. (d) subtraction/overflow scan: f64 or test-only.
+  (e) Headless smoke: --version exit 0 'Rust Encoder 0.9.2', clean exit.
+  VISUAL_PARITY_CHECKLIST: 4 documented DELIBERATE deferrals (list fill, pill radius,
+  fonts, custom titlebar) — design decisions, not bugs; left alone.
+  4th ask_user_question (main reconciliation) timed out again — stop asking每round;
+  decision recorded above; user picks it up from reports/GOAL-STATE.
+
+## Prior goal history (abbreviated)## Prior goal history (abbreviated)
 goal-2e9c38f6 COMPLETE 2026-12-20: 187/0/1 tests, .enc import, visual identity
 user-confirmed (chrome, layout, pause fix 0c55405, idle preview a8b19e7, BMP pipes
 204e485). Full detail in git history and earlier session logs.
