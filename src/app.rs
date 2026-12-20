@@ -471,6 +471,9 @@ pub struct EncoderApp {
     preview_painted_ms: Option<u64>,
     /// Outstanding neighbour-frame prefetch (prevents duplicates).
     prefetch_inflight_ms: Option<u64>,
+    /// True while the user scrubs the timeline: late-arriving decodes paint
+    /// live instead of being dropped as superseded.
+    drag_scrubbing: bool,
     current: Option<Running>,
     process_queue: bool,
     notice: String,
@@ -572,6 +575,7 @@ impl EncoderApp {
             preview_cache: PreviewFrameCache::new(48),
             preview_painted_ms: None,
             prefetch_inflight_ms: None,
+            drag_scrubbing: false,
             current: None,
             process_queue: false,
             notice: String::new(),
@@ -1062,6 +1066,15 @@ impl EncoderApp {
                             // A new seek superseded the request while FFmpeg was
                             // decoding. Let ensure_preview send the latest request
                             // next frame. (The result was already cached above.)
+                            // While scrubbing the timeline, paint the late frame
+                            // anyway — live seek shows whatever the decoder has
+                            // finished with; the next request follows immediately.
+                            if self.drag_scrubbing && self.selected_job == Some(id) {
+                                if let Ok(preview) = result {
+                                    self.preview_pixels = Some(preview);
+                                    self.preview_error = None;
+                                }
+                            }
                             self.preview_for = None;
                         }
                     }
@@ -1654,6 +1667,7 @@ impl EncoderApp {
             self.preview_painted_ms = None;
             self.prefetch_inflight_ms = None;
             self.preview_cache.clear();
+            self.drag_scrubbing = false;
         }
         let Some(id) = self.selected_job else { return; };
         let Some(job) = self.jobs.iter().find(|j| j.id == id) else { return; };
@@ -1802,7 +1816,7 @@ impl EncoderApp {
     /// forward steps hit the cache. Bounded to one outstanding prefetch and
     /// skipped during playback (the native stream drives frames then).
     fn maybe_prefetch_next_frame(&mut self, painted_ms: u64) {
-        if self.preview_playing || self.prefetch_inflight_ms.is_some() { return; }
+        if self.preview_playing || self.prefetch_inflight_ms.is_some() || self.drag_scrubbing { return; }
         let Some(job) = self.jobs.iter().find(|j| Some(j.id) == self.selected_job) else { return };
         let Some(media) = &job.media else { return };
         let Some(duration) = media.duration_sec.filter(|d| d.is_finite() && *d > 0.0) else { return };
@@ -2362,13 +2376,35 @@ impl EncoderApp {
                 if (response.clicked() || response.dragged())
                     && let Some(pos) = response.interact_pointer_pos()
                 {
-                    self.preview_seconds = (duration *
+                    let new_seconds = (duration *
                         ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64)
                         .clamp(0.0, duration);
-                    self.preview_requested_seconds = self.preview_seconds;
+                    if response.drag_started() {
+                        // Scrubbing: late-arriving decodes paint live (see the
+                        // PreviewReady superseded branch).
+                        self.drag_scrubbing = true;
+                    }
+                    self.preview_seconds = new_seconds;
+                    self.preview_requested_seconds = new_seconds;
                     self.preview_playing = false;
-                    self.stop_native_video();
+                    // Tear down a running session only when the gesture
+                    // begins. Clearing the in-flight request on every move
+                    // dropped every live frame before it could paint — the
+                    // preview only moved when the drag was let go.
+                    if response.drag_started() || response.clicked() {
+                        self.stop_native_video();
+                    }
+                    // Live seek through the frame cache: positions near the
+                    // playhead paint instantly, without waiting for FFmpeg.
+                    let target_ms = (new_seconds * 1000.0).round() as u64;
+                    if let Some(frame) = self.preview_cache.lookup(target_ms, 45).cloned() {
+                        self.preview_painted_ms = Some(target_ms);
+                        self.paint_preview_frame(ui.ctx(), &frame, new_seconds);
+                    }
                     ui.ctx().request_repaint();
+                }
+                if response.drag_stopped() {
+                    self.drag_scrubbing = false;
                 }
                 // Frame stepping and the seconds readout moved into the compact
                 // transport strip above; this row keeps the range and 5-second jumps.
