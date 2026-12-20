@@ -359,6 +359,23 @@ pub struct EncoderApp {
     process_queue: bool,
     notice: String,
     dirty_since: Option<Instant>,
+    // --- Left-column workflow state (Shutter-style destination slots) ---
+    /// Selected destination tab: 0 = Output 1, 1 = Output 2, 2 = Output 3,
+    /// 3 = FTP (display-only; no FTP transport in this build).
+    dest_slot: usize,
+    /// Per-slot output folder memory. The active slot is mirrored into
+    /// `settings.output_dir`, so queued jobs pick it up exactly as before.
+    dest_slots: Vec<String>,
+    output_prefix: String,
+    output_suffix: String,
+    prefix_enabled: bool,
+    suffix_enabled: bool,
+    // Previous-frame heights of the left-column blocks; they stretch the
+    // file list to fill the pane without leaving a layout gap.
+    left_chrome_h: f32,
+    left_fn_h: f32,
+    left_dest_h: f32,
+    left_prog_h: f32,
 }
 
 impl EncoderApp {
@@ -434,6 +451,16 @@ impl EncoderApp {
             process_queue: false,
             notice: String::new(),
             dirty_since: None,
+            dest_slot: 0,
+            dest_slots: vec![String::new(); 4],
+            output_prefix: String::new(),
+            output_suffix: String::new(),
+            prefix_enabled: false,
+            suffix_enabled: false,
+            left_chrome_h: 150.0,
+            left_fn_h: 110.0,
+            left_dest_h: 185.0,
+            left_prog_h: 95.0,
         }
     }
 
@@ -1003,6 +1030,18 @@ impl EncoderApp {
         }
     }
 
+    /// Switch the active destination slot (Shutter destination tabs). Each
+    /// slot remembers its own output folder; switching stores the current
+    /// `settings.output_dir` in the outgoing slot and loads the incoming one,
+    /// so newly queued jobs encode to the selected slot's folder.
+    fn switch_dest_slot(&mut self, slot: usize) {
+        if slot == self.dest_slot || slot >= self.dest_slots.len() || slot == 3 { return; }
+        self.dest_slots[self.dest_slot] = std::mem::take(&mut self.settings.output_dir);
+        self.dest_slot = slot;
+        self.settings.output_dir = std::mem::take(&mut self.dest_slots[slot]);
+        self.mark_settings_changed();
+    }
+
     fn header_ui(&mut self, ui: &mut egui::Ui) {
         self.dependencies_ui(ui);
         // Shutter-style top bar: STATUS_BAR (#232328) fill with a 1 px
@@ -1092,49 +1131,97 @@ impl EncoderApp {
         ui.separator();
     }
 
-    fn files_ui(&mut self, ui: &mut egui::Ui, list_height: f32) {
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(format!("Choose files ({})", self.jobs.len()));
-            if ui.button("Add files…").clicked()
-                && let Some(files) = rfd::FileDialog::new().pick_files()
-            {
-                self.add_files(files);
-            }
-            if ui.button("Clear finished").clicked() {
-                self.jobs.retain(|j| !matches!(j.status, JobState::Completed | JobState::Cancelled | JobState::Failed(_)));
-                if !self.jobs.iter().any(|j| Some(j.id) == self.selected_job) {
-                    self.selected_job = self.jobs.first().map(|j| j.id);
+    /// Shutter 'Choose files' panel: title, pill Browse/Clear buttons, the
+    /// yt-dlp + filter rows, a 'Name'/count header band and the full-height
+    /// c35 recessed file-list box. `list_height` is the inner list height;
+    /// the caller stretches it to fill the left pane. Returns the block's
+    /// total height for the stretch measurement.
+    fn files_ui(&mut self, ui: &mut egui::Ui, list_height: f32) -> f32 {
+        let y0 = ui.cursor().min.y;
+        shutter_theme::left_panel_frame().show(ui, |ui| {
+            shutter_theme::panel_title(ui, "Choose files");
+            ui.horizontal(|ui| {
+                if shutter_theme::pill_button(ui, "Browse…", true)
+                    .on_hover_text("Add media files to the queue").clicked()
+                    && let Some(files) = rfd::FileDialog::new().pick_files()
+                {
+                    self.add_files(files);
                 }
-            }
+                if shutter_theme::pill_button(ui, "Clear", !self.jobs.is_empty())
+                    .on_hover_text("Remove every file from the queue").clicked()
+                {
+                    self.jobs.clear();
+                    self.selected_job = None;
+                    persist_queue(&self.jobs);
+                }
+            });
+            // yt-dlp download-to-queue: the URL goes straight into the queue
+            // once the download lands in the output folder.
+            ui.horizontal_wrapped(|ui| {
+                let go = ui.button("Download URL");
+                let field = ui.add(egui::TextEdit::singleline(&mut self.download_url)
+                    .hint_text("https://… (yt-dlp)").desired_width(220.0));
+                let submitted = field.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if (go.clicked() || submitted) && !self.download_url.trim().is_empty() {
+                    self.start_url_download();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.queue_filter)
+                    .hint_text("Filter files…").desired_width((ui.available_width()-105.0).max(80.0)));
+                ui.checkbox(&mut self.compact_queue, "Compact");
+            });
+            self.render_file_list_box(ui, list_height);
         });
-        // yt-dlp download-to-queue: the URL goes straight into the queue
-        // once the download lands in the output folder.
-        ui.horizontal_wrapped(|ui| {
-            let go = ui.button("Download URL");
-            let field = ui.add(egui::TextEdit::singleline(&mut self.download_url)
-                .hint_text("https://… (yt-dlp)").desired_width(220.0));
-            let submitted = field.lost_focus()
-                && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            if (go.clicked() || submitted) && !self.download_url.trim().is_empty() {
-                self.start_url_download();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.queue_filter)
-                .hint_text("Filter files…").desired_width((ui.available_width()-105.0).max(80.0)));
-            ui.checkbox(&mut self.compact_queue, "Compact");
-        });
-        ui.small("Drop files here. Settings apply to pending jobs.");
-        ui.separator();
+        ui.cursor().min.y - y0
+    }
 
+    /// The recessed c35 box: 'Name'/count header band (Shutter sortName +
+    /// lblFiles) above the stretched file list.
+    fn render_file_list_box(&mut self, ui: &mut egui::Ui, list_height: f32) {
+        let count_text = format!("{} File{}", self.jobs.len(),
+            if self.jobs.len() == 1 { "" } else { "s" });
+        egui::Frame::NONE
+            .fill(shutter_theme::C35)
+            .stroke(egui::Stroke::new(1.0, shutter_theme::C50))
+            .corner_radius(egui::CornerRadius::same(6))
+            .show(ui, |ui| {
+                egui::Frame::NONE
+                    .fill(shutter_theme::C35)
+                    .inner_margin(egui::Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Name").color(shutter_theme::C120));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new(count_text.clone()).color(shutter_theme::C225));
+                            });
+                        });
+                    });
+                let (remove_id, retry_id) = self.render_file_list(ui, list_height);
+                if let Some(id) = remove_id {
+                    self.jobs.retain(|j| j.id != id);
+                    if self.selected_job == Some(id) {
+                        self.selected_job = self.jobs.first().map(|j| j.id);
+                    }
+                    persist_queue(&self.jobs);
+                }
+                if let Some(id) = retry_id { self.retry_failed(id); }
+            });
+    }
+
+    fn render_file_list(&mut self, ui: &mut egui::Ui, list_height: f32) -> (Option<u64>, Option<u64>) {
         let mut remove_id = None;
         let mut retry_id = None;
         let visible = matching_jobs(&self.jobs, self.queue_filter.trim());
         if self.jobs.is_empty() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(20.0);
-                ui.label("No files added");
-                ui.small("Choose files or drop media here.");
+            // Shutter keeps the full-height c35 box with its drop hint when
+            // the list is empty (the addToList overlay).
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), list_height),
+                egui::Layout::top_down(egui::Align::Center), |ui| {
+                ui.add_space((list_height * 0.38).max(10.0));
+                ui.label(egui::RichText::new("Drop files here").color(shutter_theme::C120).size(15.0));
+                ui.label(egui::RichText::new("or use Browse… to add media").color(shutter_theme::C120));
             });
         } else if visible.is_empty() {
             ui.small("No files match the filter.");
@@ -1261,14 +1348,7 @@ impl EncoderApp {
                     }
                 });
         }
-        if let Some(id) = remove_id {
-            self.jobs.retain(|j| j.id != id);
-            if self.selected_job == Some(id) {
-                self.selected_job = self.jobs.first().map(|j| j.id);
-            }
-            persist_queue(&self.jobs);
-        }
-        if let Some(id) = retry_id { self.retry_failed(id); }
+        (remove_id, retry_id)
     }
 
     /// Keep at most one preview decode in flight per selected file. Rapid scrubs
@@ -1884,9 +1964,26 @@ impl EncoderApp {
         ui.small("Embedded playback uses FFmpeg. In/Out marks, frame seek, Undo, queue clip and split are available above. Splits export separate clips (not a joined EDL); stream-copy cuts are keyframe-inexact.");
     }
 
-    fn function_ui(&mut self, ui: &mut egui::Ui) {
+    /// Shutter 'Choose function' panel: the function combo with the
+    /// Start function / Cancel pill buttons directly beneath it
+    /// (ChooseFunction.java btnStart/btnCancel). Returns the block height.
+    fn function_ui(&mut self, ui: &mut egui::Ui) -> f32 {
+        let y0 = ui.cursor().min.y;
+        let changed = shutter_theme::left_panel_frame().show(ui, |ui| {
+            shutter_theme::panel_title(ui, "Choose function");
+            let changed = self.preset_combo(ui);
+            self.queue_control_row(ui);
+            ui.small("Function changes update queued jobs; active and completed jobs are unchanged.");
+            changed
+        }).inner;
+        if changed { self.mark_settings_changed(); }
+        ui.cursor().min.y - y0
+    }
+
+    /// The function dropdown plus the preset-change cleanup; returns true if
+    /// the settings changed.
+    fn preset_combo(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
-        ui.heading("Choose function");
         let previous_preset = self.settings.preset;
         egui::ComboBox::from_id_salt("preset")
             .selected_text(self.settings.preset.label())
@@ -1939,9 +2036,176 @@ impl EncoderApp {
                 self.settings.saturation = 1.0; self.settings.gamma = 1.0;
             }
         }
-        ui.small("Function changes update queued jobs; active and completed jobs are unchanged.");
-        ui.add_space(6.0);
-        if changed { self.mark_settings_changed(); }
+        changed
+    }
+
+    /// Shutter's btnStart/btnCancel row directly under the function combo.
+    /// 'Cancel' stays disabled until something is encoding, like
+    /// ChooseFunction.java's btnCancel. 'Pause queue' appears only while the
+    /// queue is running (replaces the old footer 'Pause after current').
+    fn queue_control_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let pending = self.jobs.iter().any(|j| j.status.is_pending());
+            let running = self.current.is_some();
+            let start_label = if running { "Resume after current" } else { "Start function" };
+            if shutter_theme::pill_button(ui, start_label, pending && !self.process_queue)
+                .on_hover_text("Encode the queued files with the current settings").clicked()
+            {
+                self.process_queue = true;
+            }
+            let cancelling = self.current.as_ref().is_some_and(|running|
+                self.jobs.iter().any(|j| j.id == running.id
+                    && matches!(j.status, JobState::Cancelling)));
+            if shutter_theme::pill_button(ui, "Cancel", running && !cancelling)
+                .on_hover_text("Cancel the file that is encoding now").clicked()
+            {
+                self.cancel_running();
+            }
+            if self.process_queue
+                && shutter_theme::pill_button(ui, "Pause queue", true)
+                    .on_hover_text("Stop starting new files after the current one").clicked()
+            {
+                self.process_queue = false;
+            }
+        });
+    }
+
+    /// Shutter left column: Choose files (stretched to fill) -> Choose
+    /// function -> Output/Destination -> Progress status. The file list fills
+    /// the space left over from the other blocks (measured on the previous
+    /// frame; first-frame defaults converge within one frame), so no empty
+    /// gap remains between 'Choose files' and 'Choose function'.
+    fn left_column_ui(&mut self, ui: &mut egui::Ui) {
+        let gap = 6.0;
+        let reserved = self.left_chrome_h + self.left_fn_h + self.left_dest_h
+            + self.left_prog_h + 3.0 * gap;
+        let list_height = (ui.available_height() - reserved).max(110.0);
+        let files_total = self.files_ui(ui, list_height);
+        self.left_chrome_h = (files_total - list_height).max(30.0);
+        ui.add_space(gap);
+        self.left_fn_h = self.function_ui(ui).max(40.0);
+        ui.add_space(gap);
+        self.left_dest_h = self.destination_ui(ui).max(40.0);
+        ui.add_space(gap);
+        self.left_prog_h = self.progress_ui(ui).max(30.0);
+    }
+
+    /// Shutter 'Destination' panel moved into the left stack: Output 1/2/3
+    /// (+ FTP placeholder) tabs, the output folder with 'Change' and
+    /// 'Same as source', and prefix/suffix checkboxes (Destination.java).
+    /// Returns the block height.
+    fn destination_ui(&mut self, ui: &mut egui::Ui) -> f32 {
+        let y0 = ui.cursor().min.y;
+        shutter_theme::left_panel_frame().show(ui, |ui| {
+            shutter_theme::panel_title(ui, "Output / Destination");
+            self.destination_tab_row(ui);
+            self.destination_path_row(ui);
+            self.prefix_suffix_row(ui);
+        });
+        ui.cursor().min.y - y0
+    }
+
+    /// Destination 1/2/3 tabs. FTP is shown for layout parity but disabled:
+    /// this build has no FTP transport.
+    fn destination_tab_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for (slot, label) in ["Output 1", "Output 2", "Output 3", "FTP"].into_iter().enumerate() {
+                let enabled = slot < 3;
+                let response = ui.add_enabled(enabled,
+                    egui::Button::selectable(self.dest_slot == slot, label)
+                        .corner_radius(shutter_theme::PILL_RADIUS as u8));
+                if response.clicked() { self.switch_dest_slot(slot); }
+                if !enabled {
+                    response.on_disabled_hover_text("FTP output is not implemented in this build yet");
+                }
+            }
+        });
+    }
+
+    /// Output folder field + 'Change' (folder picker) / 'Same as source'
+    /// (clear) pills. The empty field hints 'Same as source' like
+    /// Destination.java's lblDestinationN.
+    fn destination_path_row(&mut self, ui: &mut egui::Ui) {
+        let mut dir_changed = ui.add(egui::TextEdit::singleline(&mut self.settings.output_dir)
+            .hint_text("Same as source").desired_width(ui.available_width())).changed();
+        ui.horizontal_wrapped(|ui| {
+            if shutter_theme::pill_button(ui, "Change", true)
+                .on_hover_text("Choose the output folder for this slot").clicked()
+                && let Some(folder) = rfd::FileDialog::new().pick_folder()
+            {
+                self.settings.output_dir = folder.to_string_lossy().to_string();
+                dir_changed = true;
+            }
+            if shutter_theme::pill_button(ui, "Same as source", true)
+                .on_hover_text("Write next to each source file").clicked()
+            {
+                self.settings.output_dir.clear();
+                dir_changed = true;
+            }
+        });
+        if dir_changed { self.mark_settings_changed(); }
+    }
+
+    /// Prefix/suffix naming checkboxes with their text fields. The FFmpeg
+    /// engine does not rename outputs yet, so these are queue-side state only.
+    fn prefix_suffix_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.prefix_enabled, "Prefix");
+            ui.add_enabled(self.prefix_enabled,
+                egui::TextEdit::singleline(&mut self.output_prefix)
+                    .hint_text("text").desired_width(80.0));
+            ui.checkbox(&mut self.suffix_enabled, "Suffix");
+            ui.add_enabled(self.suffix_enabled,
+                egui::TextEdit::singleline(&mut self.output_suffix)
+                    .hint_text("text").desired_width(80.0));
+        });
+        ui.small("Prefix/suffix renaming is not applied by the FFmpeg engine yet.");
+    }
+
+    /// Shutter 'Progress status' panel at the bottom of the left column:
+    /// 'No encode is running' readout + fully rounded progress bar with the
+    /// percentage (Progress.java lblCurrentEncoding/progressBar).
+    /// Returns the block height.
+    fn progress_ui(&mut self, ui: &mut egui::Ui) -> f32 {
+        let y0 = ui.cursor().min.y;
+        shutter_theme::left_panel_frame().show(ui, |ui| {
+            shutter_theme::panel_title(ui, "Progress status");
+            self.progress_readout(ui);
+        });
+        ui.cursor().min.y - y0
+    }
+
+    fn progress_readout(&mut self, ui: &mut egui::Ui) {
+        let running_id = self.current.as_ref().map(|r| r.id);
+        let job = running_id.and_then(|id| self.jobs.iter().find(|j| j.id == id));
+        let (label, fraction) = match job {
+            Some(job) => {
+                let name = job.input.file_name()
+                    .map(|x| x.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".into());
+                let fraction = job.media.as_ref()
+                    .and_then(|m| encode::expected_duration(m, &job.options))
+                    .map(|d| if job.options.two_pass {
+                        (((job.pass as f64 - 1.0) + job.elapsed_sec / d) / 2.0).clamp(0.0, 1.0) as f32
+                    } else { (job.elapsed_sec / d).clamp(0.0, 1.0) as f32 })
+                    .unwrap_or(0.0);
+                (format!("Encoding: {name}"), fraction)
+            }
+            None => {
+                let text = if self.process_queue { "Preparing queue…" } else { "No encode is running" };
+                (text.to_owned(), 0.0)
+            }
+        };
+        let label_color = if self.current.is_some() { shutter_theme::C225 } else { shutter_theme::C120 };
+        ui.label(egui::RichText::new(label).color(label_color).strong());
+        shutter_theme::progress_bar(ui, fraction, &format!("{}%", (fraction * 100.0).round() as i32));
+        // Queue summary (moved here from the global footer) + live speed.
+        let complete = self.jobs.iter().filter(|j| matches!(j.status, JobState::Completed)).count();
+        let mut summary = format!("{complete}/{} completed", self.jobs.len());
+        if let Some(job) = job && !job.speed.is_empty() {
+            summary.push_str(&format!(" · {} · {:.1}s", job.speed, job.elapsed_sec));
+        }
+        ui.small(summary);
     }
 
     fn options_ui(&mut self, ui: &mut egui::Ui) {
@@ -2896,7 +3160,10 @@ impl EncoderApp {
 
     fn footer_ui(&mut self, ui: &mut egui::Ui) {
         // Shutter status bar: STATUS_BAR fill (#232328) with a 1px WINDOW_BORDER
-        // (#2D2D2D) top band, ~22 px tall. All functional info is kept unchanged.
+        // (#2D2D2D) top band, ~22 px tall. The queue controls and the progress
+        // readout now live in the left column (Shutter keeps them out of the
+        // status bar); the footer keeps the notice channel for save/load,
+        // download and validation errors.
         let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 22.0));
         ui.painter().rect_filled(rect, 0.0, shutter_theme::STATUS_BAR);
         ui.painter().line_segment(
@@ -2908,39 +3175,10 @@ impl EncoderApp {
             egui::Layout::top_down(egui::Align::Center),
             |inner| {
                 inner.horizontal_wrapped(|ui| {
-            let pending = self.jobs.iter().any(|j| j.status.is_pending());
-            if ui.add_enabled(pending && !self.process_queue, egui::Button::new(
-                if self.current.is_some() { "Resume after current" } else { "▶ Start function" }
-            )).clicked() {
-                self.process_queue = true;
-            }
-            if self.process_queue && ui.button("Pause after current").clicked() {
-                self.process_queue = false;
-            }
-            if let Some(running) = &self.current {
-                let cancelling = self.jobs.iter().any(|j| j.id == running.id && matches!(j.status, JobState::Cancelling));
-                if ui.add_enabled(!cancelling, egui::Button::new("Cancel current")).clicked() {
-                    self.cancel_running();
-                }
-            }
-            let complete = self.jobs.iter().filter(|j| matches!(j.status, JobState::Completed)).count();
-            ui.label(format!("{complete}/{} completed", self.jobs.len()));
-        });
-        if let Some(running) = &self.current
-            && let Some(job) = self.jobs.iter().find(|j| j.id == running.id)
-        {
-            inner.horizontal_wrapped(|ui| {
-                ui.small(format!("Progress status: {}", job.status.label()));
-                if !job.speed.is_empty() {
-                    ui.small(format!("{} · {:.1}s", job.speed, job.elapsed_sec));
-                }
-            });
-        } else {
-            inner.small(if self.process_queue { "Preparing queue…" } else { "No encoding running" });
-        }
-        if !self.notice.is_empty() {
-            inner.colored_label(egui::Color32::LIGHT_RED, &self.notice);
-        }
+                    if !self.notice.is_empty() {
+                        ui.colored_label(egui::Color32::LIGHT_RED, &self.notice);
+                    }
+                });
             });
     }
 }
@@ -3200,9 +3438,7 @@ impl eframe::App for EncoderApp {
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(egui::vec2(left, body_height),
                     egui::Layout::top_down(egui::Align::Min), |ui| {
-                        self.files_ui(ui, (body_height - 245.0).max(130.0));
-                        ui.separator();
-                        self.function_ui(ui);
+                        self.left_column_ui(ui);
                     });
                 let drag_left = pane_drag_handle(ui, body_height);
                 if drag_left.dragged() {
@@ -3245,6 +3481,8 @@ impl eframe::App for EncoderApp {
                     .show(&mut columns[0], |ui| {
                         self.files_ui(ui, (body_height - 430.0).clamp(135.0, 265.0));
                         self.function_ui(ui);
+                        self.destination_ui(ui);
+                        self.progress_ui(ui);
                         ui.separator();
                         self.ensure_preview();
                         self.preview_ui(ui);
@@ -3259,6 +3497,8 @@ impl eframe::App for EncoderApp {
                 .show(ui, |ui| {
                     self.files_ui(ui, 190.0);
                     self.function_ui(ui);
+                    self.destination_ui(ui);
+                    self.progress_ui(ui);
                     ui.separator();
                     self.ensure_preview();
                     self.preview_ui(ui);
@@ -3868,12 +4108,42 @@ mod tests {
             let mut app = EncoderApp::new();
             app.settings = Settings::default();
             app.header_ui(ui);
+            app.left_column_ui(ui);
             app.files_ui(ui, 160.0);
+            app.function_ui(ui);
+            app.destination_ui(ui);
+            app.progress_ui(ui);
             app.ensure_preview();
             app.preview_ui(ui);
             app.options_ui(ui);
             app.footer_ui(ui);
         });
+        // The left column also has to render with a populated queue.
+        egui::__run_test_ui(|ui| {
+            let mut app = EncoderApp::new();
+            app.settings = Settings::default();
+            app.jobs.push(dummy_job(1, JobState::Queued, Preset::H264));
+            app.jobs.push(dummy_job(2, JobState::Failed("boom".into()), Preset::H265));
+            app.selected_job = Some(1);
+            app.left_column_ui(ui);
+            app.footer_ui(ui);
+        });
+    }
+
+    #[test]
+    fn destination_slots_remember_their_own_output_folders() {
+        let mut app = EncoderApp::new();
+        app.settings.output_dir = String::new();
+        app.switch_dest_slot(1);
+        assert_eq!(app.dest_slot, 1);
+        app.settings.output_dir = "/slot-two".into();
+        app.switch_dest_slot(2);
+        assert_eq!(app.dest_slot, 2);
+        assert_eq!(app.settings.output_dir, "", "slot 3 starts empty");
+        app.switch_dest_slot(1);
+        assert_eq!(app.settings.output_dir, "/slot-two", "slot 2 folder restored");
+        app.switch_dest_slot(3);
+        assert_eq!(app.dest_slot, 1, "the FTP slot stays disabled");
     }
 
     #[test]
