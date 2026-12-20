@@ -610,7 +610,8 @@ impl EncoderApp {
         let input = source.input.clone();
         if !self.settings.preset.video() && !self.settings.preset.audio_only()
             && !matches!(self.settings.preset,
-                Preset::RemuxMkv | Preset::RemuxMp4 | Preset::RemuxMov | Preset::VideoOnly)
+                Preset::RemuxMkv | Preset::RemuxMp4 | Preset::RemuxMov | Preset::VideoOnly
+                | Preset::Rewrap | Preset::Cut)
         {
             return Err("Cut exports require an encoding or stream-copy function".into());
         }
@@ -2338,10 +2339,14 @@ impl EncoderApp {
                         let group = if preset.video() { "Video codecs" }
                             else if preset.audio_only() { "Audio" }
                             else if preset.report() || preset == Preset::FrameMd5 { "Analysis" }
-                            else if matches!(preset, Preset::RemuxMkv | Preset::RemuxMp4 | Preset::RemuxMov | Preset::VideoOnly) { "Stream copy" }
+                            else if matches!(preset, Preset::RemuxMkv | Preset::RemuxMp4 | Preset::RemuxMov | Preset::VideoOnly | Preset::Cut) { "Stream copy" }
                             else { "Images & subtitles" };
                         if group == category {
-                            changed |= ui.selectable_value(&mut self.settings.preset, preset, preset.label()).changed();
+                            let mut item = ui.selectable_value(&mut self.settings.preset, preset, preset.label());
+                            if preset == Preset::Cut {
+                                item = item.on_hover_text("This function only cuts on keyframes");
+                            }
+                            changed |= item.changed();
                         }
                     }
                     ui.separator();
@@ -3436,7 +3441,7 @@ impl EncoderApp {
                 {
                     ui.colored_label(egui::Color32::LIGHT_RED, "End must be greater than start.");
                 }
-                if matches!(self.settings.preset, Preset::RemuxMkv | Preset::RemuxMp4 | Preset::RemuxMov | Preset::VideoOnly) {
+                if matches!(self.settings.preset, Preset::RemuxMkv | Preset::RemuxMp4 | Preset::RemuxMov | Preset::VideoOnly | Preset::Rewrap | Preset::Cut) {
                     ui.small("Stream-copy trims are keyframe-inexact.");
                 }
                 });
@@ -4440,6 +4445,42 @@ mod tests {
         assert_eq!(app.jobs[2].options.end_seconds, 9.0);
         assert_eq!(app.queue_clip_ranges(&[(9.9999, 10.0)]).unwrap_err(),
             "Clip bounds must be within the source and at least 1 ms long");
+    }
+
+    #[test]
+    fn cut_queue_accepts_rewrap_and_cut_presets() {
+        for preset in [Preset::Rewrap, Preset::Cut] {
+            let mut app = EncoderApp::new();
+            app.settings.preset = preset;
+            let mut source = dummy_job(100, JobState::Queued, preset);
+            source.media = Some(MediaInfo {
+                duration_sec: Some(10.0),
+                video_tracks: vec![Default::default()],
+                ..Default::default()
+            });
+            app.jobs.push(source);
+            app.selected_job = Some(100);
+            app.next_id = 101;
+            assert_eq!(app.queue_clip_ranges(&[(1.0, 3.0)]).unwrap(), 1);
+            assert_eq!(app.jobs.len(), 2);
+            assert_eq!(app.jobs[1].options.preset, preset);
+            assert_eq!(app.jobs[1].trim_override, Some((1.0, 3.0)));
+        }
+    }
+
+    #[test]
+    fn cut_queue_refuses_analysis_and_extraction_presets() {
+        for preset in [Preset::BlackDetect, Preset::ExtractSrt] {
+            let mut app = EncoderApp::new();
+            app.settings.preset = preset;
+            let mut source = dummy_job(100, JobState::Queued, Preset::H264);
+            source.media = Some(MediaInfo { duration_sec: Some(10.0), ..Default::default() });
+            app.jobs.push(source);
+            app.selected_job = Some(100);
+            assert_eq!(app.queue_clip_ranges(&[(1.0, 3.0)]).unwrap_err(),
+                "Cut exports require an encoding or stream-copy function");
+            assert_eq!(app.jobs.len(), 1);
+        }
     }
 
     #[test]

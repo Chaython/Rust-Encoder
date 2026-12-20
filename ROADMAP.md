@@ -33,6 +33,7 @@ See [FEATURE_PARITY.md](FEATURE_PARITY.md) for a more granular list. A checked e
 - [ ] Click-driven A/V-sync measurement in the GUI (button renders and the pipeline is tested; the synthetic click could not be landed headlessly)
 - [ ] Verified presentation-time-aware native A/V synchronization and multi-point editing (audio output and screen readers remain unverifiable in the sandbox)
 - [x] Multi-cut EDL merged export (trim+concat with A/V alignment), track metadata editor, MOV rewrap
+- [x] Cut without re-encoding (stream copy) — keyframe-accurate start/end trims
 - [ ] XML/EDL project interchange, retiming, more rewrap containers
 - [x] Adjustable detection thresholds (noise floor, black pixel share, minimum event length)
 - [ ] Offline detection, VMAF and comparative analysis

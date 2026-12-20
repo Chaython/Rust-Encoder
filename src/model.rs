@@ -32,6 +32,7 @@ pub enum Preset {
     Xavc,
     XavcLongGop,
     Rewrap,
+    Cut,
     Conform,
     ReplaceAudio,
     RemuxMkv,
@@ -149,14 +150,14 @@ impl AudioCodec {
 }
 
 impl Preset {
-    pub const ALL: [Preset; 60] = [
+    pub const ALL: [Preset; 61] = [
         Self::H264, Self::H265, Self::H266, Self::Av1, Self::Vp8, Self::Vp9,
         Self::ProRes, Self::Dnxhd, Self::Dnxhr, Self::CineForm, Self::Hap,
         Self::QtAnimation, Self::Uncompressed, Self::Mpeg1, Self::Mpeg2,
         Self::Mjpeg, Self::Theora, Self::Wmv, Self::Xvid, Self::Dv, Self::Ffv1,
         Self::AvcIntra, Self::XdcamHd422, Self::XdcamHd35, Self::Bluray,
         Self::Dvd, Self::Xavc, Self::XavcLongGop,
-        Self::Rewrap, Self::Conform, Self::ReplaceAudio,
+        Self::Rewrap, Self::Cut, Self::Conform, Self::ReplaceAudio,
         Self::RemuxMkv, Self::RemuxMp4, Self::RemuxMov, Self::VideoOnly,
         Self::Wav, Self::Aiff, Self::Flac, Self::Alac, Self::Mp3, Self::Aac,
         Self::Ac3, Self::Opus, Self::Vorbis, Self::Eac3, Self::TrueHd,
@@ -184,6 +185,7 @@ impl Preset {
             Self::Dvd => "DVD / MPG", Self::Xavc => "XAVC / MXF",
             Self::XavcLongGop => "XAVC Long GOP / MXF",
             Self::Rewrap => "Rewrap / change container (stream copy)",
+            Self::Cut => "Cut without re-encoding (stream copy)",
             Self::Conform => "Conform speed / FPS (stream copy)",
             Self::ReplaceAudio => "Replace audio / stream copy video",
             Self::RemuxMkv => "Rewrap / MKV (stream copy)",
@@ -226,7 +228,7 @@ impl Preset {
                 | Self::Xavc | Self::XavcLongGop => "mxf",
             // Dynamic-extension presets fall back to MKV; output_path keeps
             // the source container when no explicit container is selected.
-            Self::Rewrap | Self::Conform | Self::ReplaceAudio => "mkv",
+            Self::Rewrap | Self::Conform | Self::ReplaceAudio | Self::Cut => "mkv",
             Self::RemuxMp4 => "mp4", Self::RemuxMov => "mov", Self::VideoOnly => "mkv",
             Self::PngStill => "png", Self::JpegStill => "jpg",
             Self::PngSequence => "png", Self::JpegSequence => "jpg",
@@ -272,12 +274,14 @@ impl Preset {
     /// Stream-copy container rewraps and simple wrapper functions.
     pub const fn stream_copy(self) -> bool {
         matches!(self, Self::RemuxMkv | Self::RemuxMp4 | Self::RemuxMov
-            | Self::VideoOnly | Self::Rewrap | Self::Conform | Self::ReplaceAudio)
+            | Self::VideoOnly | Self::Rewrap | Self::Conform | Self::ReplaceAudio
+            | Self::Cut)
     }
     /// Whether the output container can be overridden by the user.
     pub const fn allows_container_override(self) -> bool {
         self.video() || matches!(self, Self::Rewrap | Self::Conform | Self::ReplaceAudio
-            | Self::RemuxMkv | Self::RemuxMp4 | Self::RemuxMov | Self::VideoOnly)
+            | Self::RemuxMkv | Self::RemuxMp4 | Self::RemuxMov | Self::VideoOnly
+            | Self::Cut)
     }
 }
 

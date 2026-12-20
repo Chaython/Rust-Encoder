@@ -514,6 +514,15 @@ pub fn validate_options(options: &EncodeOptions) -> Result<(), String> {
     if audio_processing && matches!(options.audio_codec, AudioCodec::Copy | AudioCodec::None) {
         return Err("Audio processing requires an encoded audio track; the Copy and None audio options discard filters".into());
     }
+    // Cut without re-encoding copies every source stream unchanged. Its
+    // command is fixed (-map 0 -c copy ...), so an audio codec override
+    // would be silently dropped; refuse it explicitly. Every other
+    // encode-time control (audio/video filters, burn-in, LUTs, rate
+    // control, EDL merging) is already refused above because Cut is
+    // neither a video nor an audio-only preset.
+    if options.preset == Preset::Cut && options.audio_codec != AudioCodec::Auto {
+        return Err("Cut without re-encoding keeps every source stream; clear the audio codec override".into());
+    }
     // Integer cross-multiplication avoids floating-point rounding and the
     // Rust parsing ambiguity around `as f64 < ...` in this comparison.
     let fps_num = u64::from(options.frame_rate_numerator);
@@ -1176,6 +1185,13 @@ pub fn build_args_with_loudness(
                     for a in ["-map_metadata", "0", "-map_chapters", "0"] { arg!(a); }
                 },
             }
+        }
+        Preset::Cut => {
+            // Shutter's Cut: copy every stream unchanged (-c copy), like
+            // Rewrap's copy path. The shared -ss/-t trim args above still
+            // apply, but copied streams can only be cut on keyframes (see
+            // the catalog hover text).
+            for a in ["-map", "0", "-c", "copy", "-map_metadata", "0", "-map_chapters", "0"] { arg!(a); }
         }
         Preset::Conform => {
             // Shutter conforms FPS by scaling the input timestamps (-itsscale)
@@ -1847,6 +1863,7 @@ fn tag(preset: Preset) -> &'static str {
         Preset::Dvd => "dvd", Preset::Xavc => "xavc", Preset::XavcLongGop => "xavc_long_gop",
         Preset::Rewrap => "rewrap", Preset::Conform => "conform",
         Preset::ReplaceAudio => "replace_audio",
+        Preset::Cut => "cut",
         // The legacy MKV remux keeps its own tag: the generalized Rewrap
         // above already claims "rewrap", and both presets write .mkv output,
         // so sharing the tag would collide on '{stem}_rewrap.mkv'.
@@ -4543,6 +4560,85 @@ fn stream_copy_functions_build_copy_commands() {
     let o = options(Preset::ReplaceAudio);
     assert!(validate_options(&o).is_err());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cut_builds_stream_copy_command_with_trim() {
+    let dir = std::env::temp_dir().join(format!("rust-encoder-cut-{:?}", std::thread::current().id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("source.mkv");
+    fs::write(&input, b"fixture").unwrap();
+    let to_text = |args: Vec<OsString>| -> Vec<String> {
+        args.into_iter().map(|x| x.to_string_lossy().into_owned()).collect()
+    };
+    // Cut copies every stream unchanged: map 0, copy, metadata and chapters.
+    let o = options(Preset::Cut);
+    let args = to_text(build_args(&input, &dir.join("out.mkv"), &o).unwrap());
+    assert!(args.windows(2).any(|p| p[0] == "-map" && p[1] == "0"), "{args:?}");
+    assert!(args.windows(2).any(|p| p[0] == "-c" && p[1] == "copy"), "{args:?}");
+    assert!(args.windows(2).any(|p| p[0] == "-map_metadata" && p[1] == "0"), "{args:?}");
+    assert!(args.windows(2).any(|p| p[0] == "-map_chapters" && p[1] == "0"), "{args:?}");
+    assert!(!args.iter().any(|a| a == "-c:v" || a == "-c:a"), "{args:?}");
+    // The shared -ss/-t trim args apply to stream copy as well.
+    let mut o = o;
+    o.start_seconds = 1.0;
+    o.end_seconds = 3.0;
+    let args = to_text(build_args(&input, &dir.join("out.mkv"), &o).unwrap());
+    assert!(args.windows(2).any(|p| p[0] == "-ss" && p[1] == "1.000"), "{args:?}");
+    assert!(args.windows(2).any(|p| p[0] == "-t" && p[1] == "2.000"), "{args:?}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cut_rejects_processing_options() {
+    // Audio processing cannot apply to a stream copy.
+    let mut o = options(Preset::Cut);
+    o.audio_gain_db = 3.0;
+    let err = validate_options(&o).unwrap_err();
+    assert!(err.contains("Audio processing requires an encoding preset"), "{err}");
+
+    // Video filters cannot apply to a stream copy.
+    let mut o = options(Preset::Cut);
+    o.deinterlace = true;
+    let err = validate_options(&o).unwrap_err();
+    assert!(err.contains("Video filters require a video-encoding function"), "{err}");
+
+    // Subtitle burn-in cannot apply to a stream copy.
+    let mut o = options(Preset::Cut);
+    o.subtitle_burn_in = true;
+    o.external_subtitle = Some(PathBuf::from("sub.srt"));
+    let err = validate_options(&o).unwrap_err();
+    assert!(err.contains("Subtitle burn-in requires a video encoding function"), "{err}");
+
+    // The fixed copy command ignores an audio codec override.
+    let mut o = options(Preset::Cut);
+    o.audio_codec = AudioCodec::Aac;
+    let err = validate_options(&o).unwrap_err();
+    assert!(err.contains("audio codec override"), "{err}");
+
+    // A plain Cut with defaults is valid.
+    assert!(validate_options(&options(Preset::Cut)).is_ok());
+}
+
+#[test]
+fn cut_output_path_and_tag_differ_from_rewrap() {
+    let dir = std::env::temp_dir().join(format!("rust-encoder-cut-tags-{:?}", std::thread::current().id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("source.mp4");
+    fs::write(&input, b"fixture").unwrap();
+    let mut cut = options(Preset::Cut);
+    cut.output_dir = Some(dir.clone());
+    let mut rewrap = options(Preset::Rewrap);
+    rewrap.output_dir = Some(dir.clone());
+    let cut_path = output_path(&input, &cut).unwrap();
+    let rewrap_path = output_path(&input, &rewrap).unwrap();
+    assert_ne!(cut_path, rewrap_path);
+    assert!(cut_path.to_string_lossy().ends_with("_cut.mkv"));
+    assert!(rewrap_path.to_string_lossy().ends_with("_rewrap.mkv"));
+    assert_eq!(tag(Preset::Cut), "cut");
+    assert_eq!(tag(Preset::Rewrap), "rewrap");
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -73,22 +73,65 @@ pub fn import_xml(xml: &str, base: &Settings) -> Result<ImportResult, String> {
     // as H.264 merely because that happens to be the default.
     let function = get("comboFonctions")
         .ok_or("Preset does not contain a comboFonctions entry")?;
+    // Shutter function display strings are localized (en.properties / fr.properties) and
+    // can carry spacing, punctuation and case variations. Normalize defensively but keep
+    // every alias explicit so an unfamiliar string never silently lands on the wrong codec.
     let preset = match function.trim().to_ascii_lowercase().as_str() {
+        // Stream copy / wrapper functions
+        "rewrap" => Preset::Rewrap,
+        "conform" => Preset::Conform,
+        "replace audio" => Preset::ReplaceAudio,
+        // Video codecs (display strings confirmed in Shutter Encoder jar + en.properties)
         "h.264" | "h264" => Preset::H264,
         "h.265" | "h265" | "hevc" => Preset::H265,
+        "h.266" => Preset::H266,
         "av1" => Preset::Av1,
+        "vp8" => Preset::Vp8,
         "vp9" => Preset::Vp9,
+        "mpeg-1" => Preset::Mpeg1,
+        "mpeg-2" => Preset::Mpeg2,
+        "mjpeg" => Preset::Mjpeg,
+        "xvid" => Preset::Xvid,
+        "wmv" => Preset::Wmv,
+        "theora" => Preset::Theora,
+        "avc-intra" | "avc-intra 100" => Preset::AvcIntra,
+        "xdcam hd422" => Preset::XdcamHd422,
+        "xdcam hd 35" => Preset::XdcamHd35,
+        "blu-ray" | "bluray" => Preset::Bluray,
+        "dvd" => Preset::Dvd,
+        "ffv1" => Preset::Ffv1,
+        "hap" => Preset::Hap,
+        "gopro cineform" | "cineform" => Preset::CineForm,
+        "xavc" => Preset::Xavc,
+        "xavc long gop" => Preset::XavcLongGop,
         "apple prores" | "prores" => Preset::ProRes,
+        "dnxhd" => Preset::Dnxhd,
         "dnxhr" => Preset::Dnxhr,
+        "uncompressed" => Preset::Uncompressed,
+        // Audio codecs
+        "aiff" => Preset::Aiff,
+        "ac3" => Preset::Ac3,
+        "dolby digital plus" | "eac3" => Preset::Eac3,
+        "dolby truehd" | "truehd" => Preset::TrueHd,
+        "vorbis" => Preset::Vorbis,
         "flac" => Preset::Flac,
         "wav" => Preset::Wav,
         "mp3" => Preset::Mp3,
         "aac" => Preset::Aac,
         "opus" => Preset::Opus,
-        _ => return Err(format!("Unsupported Shutter Encoder function: {function}")),
+        // Shutter's 'Cut without re-encoding' (functionCut): stream-copy trim that
+        // can only land on keyframes. Mapped now that Preset::Cut exists (task-1).
+        "cut without re-encoding" => Preset::Cut,
+        // Deliberately left unmapped: ambiguous AI/online-only functions.
+        _ => return Err(format!("Unsupported Shutter Encoder function: {function} (not supported by this build)")),
     };
     settings.preset = preset;
     applied.push(format!("Function: {function}"));
+    // ReplaceAudio needs the user to pick a replacement audio file in the app; the
+    // function itself imports fine, so flag the manual follow-up rather than failing.
+    if matches!(preset, Preset::ReplaceAudio) {
+        skipped.push(format!("Replace audio: choose the replacement audio file in the app before encoding"));
+    }
     // Legacy components store UI display strings. Keep only values we can
     // confidently translate and report the remainder to the user.
     if let Some(accel) = get("comboAccel") {
@@ -751,7 +794,7 @@ mod tests {
     }
     #[test]
     fn refuses_unknown_function_and_entity_declaration() {
-        let xml = "<Settings><Component><Name>comboFonctions</Name><Value>H.266</Value></Component></Settings>";
+        let xml = "<Settings><Component><Name>comboFonctions</Name><Value>Web video</Value></Component></Settings>";
         assert!(import_xml(xml, &Settings::default()).is_err());
         assert!(import_xml("<!DOCTYPE a [<!ENTITY x SYSTEM 'file:///tmp/x'>]><a/>", &Settings::default()).is_err());
     }
@@ -934,4 +977,98 @@ mod tests {
         assert!(result.skipped.is_empty());
     }
 
+    #[test]
+    fn imports_rewrap_family_functions() {
+        let rewrap = r#"<Settings><Component><Name>comboFonctions</Name><Value>Rewrap</Value></Component></Settings>"#;
+        let imported = import_xml(rewrap, &Settings::default()).unwrap();
+        assert_eq!(imported.settings.preset, Preset::Rewrap);
+        assert!(imported.applied.iter().any(|s| s.contains("Rewrap")));
+
+        let conform = r#"<Settings><Component><Name>comboFonctions</Name><Value>Conform</Value></Component></Settings>"#;
+        let imported = import_xml(conform, &Settings::default()).unwrap();
+        assert_eq!(imported.settings.preset, Preset::Conform);
+        assert!(imported.applied.iter().any(|s| s.contains("Conform")));
+
+        let mixed = r#"<Settings><Component><Name>comboFonctions</Name><Value>  ReWrap  </Value></Component></Settings>"#;
+        let imported = import_xml(mixed, &Settings::default()).unwrap();
+        assert_eq!(imported.settings.preset, Preset::Rewrap);
+    }
+
+    #[test]
+    fn imports_replace_audio_is_recognized_but_needs_replacement_file() {
+        let xml = r#"<Settings><Component><Name>comboFonctions</Name><Value>Replace audio</Value></Component></Settings>"#;
+        let result = import_xml(xml, &Settings::default());
+        // ReplaceAudio is a recognized function (not "unsupported"), but import cannot
+        // complete until the user selects a replacement audio file in the app.
+        assert!(matches!(result, Err(ref e) if e.contains("needs a replacement audio file")));
+    }
+
+    #[test]
+    fn imports_video_codec_functions() {
+        let cases = [
+            ("MPEG-1", Preset::Mpeg1),
+            ("MPEG-2", Preset::Mpeg2),
+            ("MJPEG", Preset::Mjpeg),
+            ("Xvid", Preset::Xvid),
+            ("WMV", Preset::Wmv),
+            ("Theora", Preset::Theora),
+            ("AVC-Intra 100", Preset::AvcIntra),
+            ("XDCAM HD422", Preset::XdcamHd422),
+            ("XDCAM HD 35", Preset::XdcamHd35),
+            ("Blu-ray", Preset::Bluray),
+            ("DVD", Preset::Dvd),
+            ("FFV1", Preset::Ffv1),
+            ("HAP", Preset::Hap),
+            ("GoPro CineForm", Preset::CineForm),
+            ("CineForm", Preset::CineForm),
+            ("XAVC", Preset::Xavc),
+            ("XAVC Long GOP", Preset::XavcLongGop),
+            ("H.266", Preset::H266),
+            ("VP8", Preset::Vp8),
+            ("Uncompressed", Preset::Uncompressed),
+        ];
+        for (function, expected) in cases {
+            let xml = format!(r#"<Settings><Component><Name>comboFonctions</Name><Value>{function}</Value></Component></Settings>"#);
+            let imported = import_xml(&xml, &Settings::default()).unwrap_or_else(|e| panic!("{function} failed to import: {e}"));
+            assert_eq!(imported.settings.preset, expected, "function {function}");
+            assert!(imported.applied.iter().any(|s| s.contains(function)), "applied mentions {function}");
+        }
+    }
+
+    #[test]
+    fn imports_audio_codec_functions() {
+        let cases = [
+            ("AIFF", Preset::Aiff),
+            ("AC3", Preset::Ac3),
+            ("Dolby Digital Plus", Preset::Eac3),
+            ("EAC3", Preset::Eac3),
+            ("Dolby TrueHD", Preset::TrueHd),
+            ("TrueHD", Preset::TrueHd),
+            ("Vorbis", Preset::Vorbis),
+        ];
+        for (function, expected) in cases {
+            let xml = format!(r#"<Settings><Component><Name>comboFonctions</Name><Value>{function}</Value></Component></Settings>"#);
+            let imported = import_xml(&xml, &Settings::default()).unwrap_or_else(|e| panic!("{function} failed to import: {e}"));
+            assert_eq!(imported.settings.preset, expected, "function {function}");
+            assert!(imported.applied.iter().any(|s| s.contains(function)), "applied mentions {function}");
+        }
+    }
+
+    #[test]
+    fn refuses_ambiguous_and_ai_only_functions() {
+        for function in ["Web video", "Merge", "Colorize", "Blur faces", "Background remover",
+            "Audio separation", "Video inserts", "Subtitling", "Cut detection",
+            "Media offline detection", "Extract"] {
+            let xml = format!(r#"<Settings><Component><Name>comboFonctions</Name><Value>{function}</Value></Component></Settings>"#);
+            assert!(import_xml(&xml, &Settings::default()).is_err(), "function {function} should be rejected");
+        }
+    }
+
+    #[test]
+    fn imports_cut_without_re_encoding_as_cut_preset() {
+        let xml = r#"<Settings><Component><Name>comboFonctions</Name><Value>Cut without re-encoding</Value></Component></Settings>"#;
+        let result = import_xml(xml, &Settings::default()).expect("Cut preset should import");
+        assert_eq!(result.settings.preset, Preset::Cut);
+        assert!(result.applied.iter().any(|a| a.contains("Cut without re-encoding")));
+    }
 }

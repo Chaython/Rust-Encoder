@@ -1,41 +1,84 @@
-# GOAL-STATE — Rust Encoder full-parity rewrite
+# GOAL-STATE — rust-encoder parity continuation (goal-b415807d)
+
+> Recovery doc for goal `goal-b415807d-209b-42bd-b710-75cbf02d4216`
+> ("continue parity, make encoder presets importable, add no reencode cutting etc").
+> Read this file, verify git state, resume. Update at every milestone.
 
 ## Objective
-Full-parity Shutter Encoder rewritten in Rust. Delegate between Lead + Super VL.
-Pillars: (1) fully functional, (2) settings/.enc import, (3) visually identical to Shutter Encoder 20.6.
+Continue Shutter Encoder parity: (1) make encoder presets importable — extend the
+.enc importer beyond its 11 mapped functions; (2) add no-reencode cutting — Shutter's
+"Cut without re-encoding" function (stream-copy trim, keyframe-snapped) + allow Rewrap
+in cut exports; (3) etc — further parity items in later rounds.
 
-## Ground truth
-- Original source: shutter-encoder-20.6/ (JavaFX, 126 .java) — gitignored reference.
-- Installed app: C:\Program Files\Shutter Encoder\ (Shutter Encoder.exe; bundled JRE runtime\bin\java.exe; app\Shutter Encoder.jar identical to source; app\Library has ffmpeg.exe/ffprobe.exe + DLLs + exiftool, MediaInfo, 7za, etc.).
-- Bundled FFmpeg: N-126390-g9fc8c785e2 full build (x264/x265/vp9/svtav1/aom/nvenc/amf/libass/libvmaf).
+Working dir: C:\Users\Chay\Down\Git\rust-encoder. Lead = Local Qwen (text-only).
+Previous goal goal-2e9c38f6 (full parity + visual identity) COMPLETE, user-confirmed.
 
-## Environment
-- Windows, cargo 1.100.0, rustc 1.100.0, edition 2024.
-- No java/ffmpeg on PATH — use the bundled ones under C:\Program Files\Shutter Encoder.
-- git initialized; identity Chaython <chaython@live.ca>; target/ and shutter-encoder-20.6/ gitignored.
-- %APPDATA%\rust-encoder\settings.json exists (app has run before).
+## Status — round 2 (2026-12-20): T1+T2 DONE, merged tree green, gate running
+- Merged test re-run (Lead): 198 passed / 0 failed / 1 ignored
+  (133 lib + 36 bin + 29 FFmpeg integration). Baseline was 187/0/1.
+- ENVIRONMENT ARTIFACT (not code): the Lead sandboxed pwsh denies test-binary
+  file creation in the real %TEMP% (pwsh + its direct children are allowed; the
+  freshly built test exe is not — deterministic PermissionDenied code 5 on
+  create_dir_all/write in std::env::temp_dir()). Fix: run cargo test with
+  $env:TEMP/$env:TMP redirected to target\wtemp (workspace-local). Tests use
+  temp_dir() only as generic scratch; nothing depends on real-temp semantics.
+  Subagent contexts ran the same suite green without the redirect.
+- Lead glue (integration): mapped 'cut without re-encoding' -> Preset::Cut in
+  shutter_preset.rs (replaced encimp2's TODO + placeholder test with
+  imports_cut_without_re_encoding_as_cut_preset).
+- Scratch cleaned (.tmp-jar-strings.ps1, baseline-test.txt); encimp2's scratch
+  already removed by it.
+- NEXT: final gate (Local Qwen child, read-only, <=30 calls) on the merged diff
+  vs base_ref 204e485. Gate PASS -> commit as Chaython -> mark goal progress.
+  After commit: continue parity backlog in later rounds (12-bit output, more
+  rewrap containers, GPU capability matrix, two-pass AV1, ...).
 
-## Baseline status
-- cargo build: PASS (~33s).
-- Unit tests (app::tests): 28 pass.
-- FIXED this round: gated the Unix-only yt-dlp shell-script test with #[cfg(unix)] (it broke cargo test on Windows).
-- FFmpeg integration tests: previously SKIPPED (no ffmpeg on PATH). Re-running with bundled ffmpeg on PATH for a true baseline.
+## Status — round 1 (2026-12-20)
+- base_ref: 204e485 (HEAD, clean except this file + untracked VISUAL_PARITY_CHECKLIST.md)
+- Test baseline: 187 passed / 0 failed / 1 ignored (124 lib + 34 bin + 29 FFmpeg
+  integration). Integration tests need
+  $env:PATH='C:\Program Files\Shutter Encoder\app\Library;'+$env:PATH.
+- Routes available: unsloth, nvidia, google (NO google-secondary → single-account mode).
 
-## Key diagnoses
-- Integration tests short-circuit when ffmpeg is absent, so they must run with the bundled ffmpeg to verify 'fully functional'.
-- 'Visually identical' needs side-by-side: run installed Shutter Encoder + Rust encoder, screenshot both, compare.
+## Board (round 1)
+- T1 (owner: cutfn, nvidia Super VL) Cut-without-re-encoding: Preset::Cut (stream copy + -ss/-t, keyframe note,
+  "cut" output tag), allow Rewrap+Cut in queue_clip_ranges, catalog UI, tests,
+  ROADMAP/FEATURE_PARITY lines. Route: nvidia Super VL. Write scope:
+  src/model.rs src/encode.rs src/app.rs ROADMAP.md FEATURE_PARITY.md tests/.
+- T2 (owner: encimp2, NIM Super VL — FALLBACK: first child 'encimp' on google flash-lite
+d  died QUOTA/429 with zero edits, scope verified clean; google-secondary unavailable, so
+  ladder step = NIM retry; 2nd concurrent NIM child, aggregate <=30 RPM) .enc importer expansion: map all unambiguous Shutter comboFonctions strings to
+  Preset variants (Rewrap/Conform/ReplaceAudio, video+audio codec families, stills,
+  detection); skip ambiguous; NO Cut mapping yet (variant lands in T1 — TODO marker,
+  follow-up after merge). Route: google flash-lite. Write scope:
+  src/shutter_preset.rs ONLY.
+- T3 Integration (lead, blocked by T1+T2): review diffs, re-run cargo test on merged
+  tree, add Cut .enc mapping (resume T2 child), commit as Chaython, update this file,
+  then Final gate (Local Qwen child, read-only, <=30 calls).
 
-## Routes
-- Lead = unsloth Local Qwen (me) + final gate.
-- Super VL = nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b (coding workhorse).
-- Others: nvidia/nvidia/nemotron-3-ultra-550b-a55b (judgment), nvidia/moonshotai/kimi-k3.1-pro, google/gemini-flash-lite-latest.
-- google-secondary NOT available -> single-account mode.
+## Key diagnoses / pointers
+- .enc import exists (src/shutter_preset.rs, "Import Shutter preset…" in ••• menu,
+  app.rs ~L1258) but comboFonctions match covers only h.264/h.265/av1/vp9/prores/
+  dnxhr/flac/wav/mp3/aac/opus → all other Shutter functions error out.
+- Shutter function strings: shutter-encoder-20.6/Languages/en.properties
+  (functionCut=Cut without re-encoding, cutOnKeyframesOnly=This function only cuts
+  on keyframes, functionRewrap=Rewrap, functionConform=Conform, ...).
+- Cut parity facts: Shutter Cut = stream copy (-c copy), cuts only on keyframes;
+  Rewrap.class in jar shows `-c copy -map v:0? -map a?`, mergeMultiCuts/cutSegments.
+- Rust cut export: app.rs queue_clip_ranges (~L604) allowlist = video()/audio_only()
+  presets + RemuxMkv/Mp4/Mov/VideoOnly — Rewrap MISSING (bug). Shared -ss/-t args:
+  encode.rs ~L1082. Output tag table: encode.rs ~L1848. Stream-copy tests: ~L4507.
+- Merged EDL (cut_ranges) stays re-encode-only (encode.rs L276) — matches need for
+  frame-precise concat; do not change.
+- Concurrency protocol given to children: compile errors in files outside own write
+  scope = concurrent agent mid-edit → sleep 90s, retry (max 4), never edit others' files.
+- Children do NOT commit; Lead reviews merged diff, re-runs tests, commits (Chaython).
 
-## Next action
-- [ ] Confirm integration tests pass with bundled ffmpeg.
-- [ ] Launch installed Shutter Encoder, screenshot (ground-truth UI).
-- [ ] Launch Rust encoder, screenshot, compare.
-- [ ] Create board; delegate visual-parity + .enc-import gaps to Super VL.
+## Next action (round 2+)
+After T3 gate passes: mark goal complete OR continue parity backlog (12-bit output,
+more containers MXF/AVI/TS for rewrap, GPU capability matrix, two-pass AV1, ...).
 
-## Board
-(to be filled)
+## Prior goal history (abbreviated)
+goal-2e9c38f6 COMPLETE 2026-12-20: 187/0/1 tests, .enc import, visual identity
+user-confirmed (chrome, layout, pause fix 0c55405, idle preview a8b19e7, BMP pipes
+204e485). Full detail in git history and earlier session logs.
