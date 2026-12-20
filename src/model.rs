@@ -835,10 +835,30 @@ pub fn save_settings(settings: &Settings) -> std::io::Result<()> {
 /// Rename replaces the destination on modern Windows and Unix. In particular,
 /// never delete the previous settings before the replacement: if replacement
 /// fails (e.g. antivirus holds the file), the old settings remain intact.
+///
+/// Antivirus/Defender can hold a brief handle on the file it just scanned, so a
+/// single-shot atomic save can fail with `Access is denied (os error 5)` right
+/// after an earlier save. Retry a few times with a short backoff before giving
+/// up; the last error is what the caller reports.
 fn save_settings_bytes(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(tmp, path)
+    let mut last_err = std::fs::write(&tmp, content).err();
+    if last_err.is_none() {
+        last_err = std::fs::rename(&tmp, path).err();
+    }
+    for attempt in 0..3 {
+        if last_err.is_none() { return Ok(()); }
+        std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+        if let Err(err) = std::fs::write(&tmp, content) {
+            last_err = Some(err);
+            continue;
+        }
+        last_err = std::fs::rename(&tmp, path).err();
+    }
+    match last_err {
+        None => Ok(()),
+        Some(err) => Err(err),
+    }
 }
 
 fn default_hdr_mastering_peak() -> u16 { 1000 }
