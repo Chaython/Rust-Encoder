@@ -6,6 +6,293 @@
 use eframe::egui::{self, Color32, CornerRadius, Stroke, Visuals};
 
 // ---------------------------------------------------------------------------
+// Shutter typography (Magneto / FreeSans / Montserrat)
+// ---------------------------------------------------------------------------
+
+/// Shutter's bundled fonts, copied verbatim from the reference
+/// `shutter-encoder-20.6/fonts/` directory into `assets/fonts/` so they can be
+/// embedded into the binary. Shutter itself only references them by logical
+/// family name; embedding the real files gives the Rust app the same faces.
+///
+/// - Magneto      -> the window title (Shutter: 'Magneto PLAIN 17', TopBar.java)
+/// - FreeSans     -> the main UI text (Shutter's mainFont)
+/// - Montserrat   -> button labels (Shutter's boldFont; the bundled file is the
+///   Regular weight, which matches Shutter's own PLAIN-style button text)
+const MAGNETO_TTF: &[u8] = include_bytes!("../assets/fonts/Magneto.ttf");
+const FREE_SANS_TTF: &[u8] = include_bytes!("../assets/fonts/FreeSans.ttf");
+const MONTSERRAT_TTF: &[u8] = include_bytes!("../assets/fonts/Montserrat.ttf");
+
+/// egui [`egui::FontFamily::Name`] for the Shutter window title (Magneto).
+pub const TITLE_FAMILY: &str = "ShutterTitle";
+
+/// egui [`egui::FontFamily::Name`] for Shutter button labels (Montserrat).
+pub const BUTTON_FAMILY: &str = "ShutterButton";
+
+/// Install Shutter's fonts into `ctx` and bind them to their roles:
+/// FreeSans becomes the primary proportional font (all body text) with the
+/// bundled egui fonts kept as per-glyph fallbacks, Magneto backs
+/// [`TITLE_FAMILY`] for the header title and Montserrat backs
+/// [`BUTTON_FAMILY`] for every widget using [`egui::TextStyle::Button`].
+///
+/// Idempotent per egui context (tracked in the context data map), so it is
+/// safe to call from every frame and from the headless render test.
+///
+/// set_fonts is deferred (the definitions become active at the start of the
+/// *next* pass), so this is a two-pass state machine:
+///
+/// - first pass: queue the font definitions and return false — the custom
+///   families are not bound yet, callers must keep using the default
+///   proportional font for this pass;
+/// - second pass: the Shutter fonts are active, point the Button text style
+///   at Montserrat (also unsafe before the fonts are active) and return
+///   true;
+/// - later passes: return true without touching anything.
+pub fn install_fonts(ctx: &egui::Context) -> bool {
+    // 0 = not queued, 1 = queued (active next pass), 2 = active + styled.
+    const NOT_QUEUED: u8 = 0;
+    const QUEUED: u8 = 1;
+    const ACTIVE: u8 = 2;
+    let marker = egui::Id::new("rust_encoder.shutter_fonts_installed");
+    let state = ctx.data(|data| data.get_temp::<u8>(marker).unwrap_or(NOT_QUEUED));
+    if state >= ACTIVE {
+        return true;
+    }
+    if state == QUEUED {
+        // The queued definitions were applied when this pass started, so the
+        // Shutter families are bound now. Swap the button font only now.
+        ctx.all_styles_mut(|style| {
+            let size = style
+                .text_styles
+                .get(&egui::TextStyle::Button)
+                .map(|font_id| font_id.size)
+                .unwrap_or(14.0);
+            style.text_styles.insert(
+                egui::TextStyle::Button,
+                egui::FontId::new(size, egui::FontFamily::Name(BUTTON_FAMILY.into())),
+            );
+        });
+        ctx.data_mut(|data| data.insert_temp(marker, ACTIVE));
+        return true;
+    }
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "FreeSans".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(FREE_SANS_TTF)),
+    );
+    fonts.font_data.insert(
+        "Magneto".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(MAGNETO_TTF)),
+    );
+    fonts.font_data.insert(
+        "Montserrat".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(MONTSERRAT_TTF)),
+    );
+    // FreeSans leads the proportional ramp; the bundled fonts stay behind it
+    // so glyphs FreeSans lacks (CJK, emoji, …) still render.
+    if let Some(proportional) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        proportional.insert(0, "FreeSans".to_owned());
+    }
+    fonts.families.insert(
+        egui::FontFamily::Name(TITLE_FAMILY.into()),
+        vec!["Magneto".to_owned()],
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name(BUTTON_FAMILY.into()),
+        vec!["Montserrat".to_owned()],
+    );
+    ctx.set_fonts(fonts);
+    // The definitions become active at the start of the next pass; the
+    // button font swap happens then (see the QUEUED branch above).
+    ctx.data_mut(|data| data.insert_temp(marker, QUEUED));
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Undecorated-window title bar helpers
+// ---------------------------------------------------------------------------
+
+/// Shutter title-bar window controls. Shutter's top bar uses flat 15 px SVG
+/// icons that brighten on hover; these are the egui equivalents drawn with
+/// the painter (font-independent glyphs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WindowControl {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// Draw one flat window-control glyph in the current layout and return true
+/// when it was clicked. The caller maps the result to a viewport command.
+pub fn window_control(ui: &mut egui::Ui, kind: WindowControl) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(30.0, 22.0), egui::Sense::click());
+    // Shutter brightens its icons on hover (no background fill).
+    let color = if response.hovered() { Color32::WHITE } else { C225 };
+    let painter = ui.painter();
+    let center = rect.center();
+    let stroke = Stroke::new(1.4, color);
+    match kind {
+        WindowControl::Minimize => {
+            painter.line_segment(
+                [center - egui::vec2(5.0, 0.0), center + egui::vec2(5.0, 0.0)],
+                stroke,
+            );
+        }
+        WindowControl::Maximize => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center, egui::vec2(9.0, 9.0)),
+                0.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+        }
+        WindowControl::Restore => {
+            // Two offset square outlines: the Windows restore glyph.
+            painter.rect_stroke(
+                egui::Rect::from_center_size(
+                    center + egui::vec2(2.0, -2.0),
+                    egui::vec2(8.0, 8.0),
+                ),
+                0.0,
+                Stroke::new(1.2, color),
+                egui::StrokeKind::Middle,
+            );
+            painter.rect_stroke(
+                egui::Rect::from_center_size(
+                    center + egui::vec2(-1.0, 1.0),
+                    egui::vec2(8.0, 8.0),
+                ),
+                0.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+        }
+        WindowControl::Close => {
+            let d = 4.5;
+            painter.line_segment(
+                [center - egui::vec2(d, d), center + egui::vec2(d, d)],
+                stroke,
+            );
+            painter.line_segment(
+                [center - egui::vec2(d, -d), center + egui::vec2(d, -d)],
+                stroke,
+            );
+        }
+    }
+    let tooltip = match kind {
+        WindowControl::Minimize => "Minimize",
+        WindowControl::Maximize => "Maximize",
+        WindowControl::Restore => "Restore",
+        WindowControl::Close => "Close",
+    };
+    // `on_hover_text` consumes the response, so chain the click query onto it.
+    response.on_hover_text(tooltip).clicked()
+}
+
+/// Turn `rect` into a window drag region for the undecorated title bar:
+/// pressing it starts a native window drag (keeping the window movable) and
+/// double-clicking toggles maximize/restore, the standard title-bar
+/// behaviour. Widgets drawn later on top of other rects keep their clicks;
+/// this region must not overlap interactive widgets.
+pub fn drag_region(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id) {
+    let response = ui.interact(rect, id, egui::Sense::drag());
+    let ctx = ui.ctx();
+    // For a drag-only widget `drag_started()` is true from the press frame,
+    // which starts the native window drag immediately.
+    if response.drag_started() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if response.double_clicked() {
+        let maximized = ctx
+            .input(|input| {
+                input
+                    .raw
+                    .viewports
+                    .get(&egui::ViewportId::ROOT)
+                    .and_then(|info| info.maximized)
+            })
+            .unwrap_or(false);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window corner rounding (Windows 11 DWM)
+// ---------------------------------------------------------------------------
+
+/// Ask Windows to round the window corners, matching Shutter's 15 px rounded
+/// window shape (Main.java `AntiAliasedRoundRectangle`). eframe does not
+/// expose the window handle, so the root window is located by its title and
+/// [`DWMWA_WINDOW_CORNER_PREFERENCE`] is set to `DWMWCP_ROUND`.
+///
+/// Silent no-op when the lookup fails or on Windows 10 (the attribute does
+/// not exist there), where the window keeps square corners. Called from the
+/// app's first frames; retries a few times in case the window handle is not
+/// discoverable yet. Whether the rounding is actually visible on a
+/// borderless window depends on the Windows build and needs visual review.
+pub fn apply_rounded_corners(window_title: &str) {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+        const MAX_ATTEMPTS: u32 = 10;
+        if ATTEMPTS.fetch_add(1, Ordering::Relaxed) >= MAX_ATTEMPTS {
+            return;
+        }
+
+        let title: Vec<u16> =
+            window_title.encode_utf16().chain(std::iter::once(0)).collect();
+        let hwnd = unsafe { find_window_w(std::ptr::null(), title.as_ptr()) };
+        if hwnd.is_null() {
+            return;
+        }
+
+        // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2.
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_ROUND: i32 = 2;
+        let preference = DWMWCP_ROUND;
+        let _result = unsafe {
+            dwm_set_window_attribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &preference as *const i32 as *const std::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        // S_OK (0) on Windows 11; any other HRESULT (Windows 10, unsupported
+        // build) is ignored — the window simply keeps square corners.
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window_title;
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    #[link_name = "FindWindowW"]
+    fn find_window_w(
+        class_name: *const u16,
+        window_name: *const u16,
+    ) -> *mut std::ffi::c_void;
+}
+
+#[cfg(windows)]
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    #[link_name = "DwmSetWindowAttribute"]
+    fn dwm_set_window_attribute(
+        hwnd: *mut std::ffi::c_void,
+        attribute: u32,
+        pv_attribute: *const std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+// ---------------------------------------------------------------------------
 // Palette (exact Shutter colors)
 // ---------------------------------------------------------------------------
 

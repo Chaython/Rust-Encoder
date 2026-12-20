@@ -1108,25 +1108,76 @@ impl EncoderApp {
     }
 
     /// Shutter-style top bar consolidated into a single row: app title and
-    /// FFmpeg/FFprobe dependency status on the left, and the profile/preset/
-    /// layout tools collapsed into one '•••' overflow menu on the right.
-    /// STATUS_BAR (#232328) fill with a 1 px WINDOW_BORDER (#2D2D2D) line on
-    /// top and bottom (~6 px padding). The custom undecorated title bar,
-    /// window-control dots and Magneto font remain deferred.
+    /// FFmpeg/FFprobe dependency status on the left, and the '•••' overflow
+    /// menu plus the window controls (minimize / maximize / close) on the
+    /// right. The window itself is undecorated (see `main.rs`), so this band
+    /// is the title bar: the app title uses Shutter's Magneto face and the
+    /// title area doubles as the window drag region (double-click toggles
+    /// maximize). STATUS_BAR (#232328) fill with a 1 px WINDOW_BORDER
+    /// (#2D2D2D) line on top and bottom (~6 px padding).
     fn header_ui(&mut self, ui: &mut egui::Ui) {
+        // Shutter typography: FreeSans body, Magneto title, Montserrat
+        // buttons. Idempotent per context, safe in the headless render test.
+        // The title keeps the default font on the first pass, until the
+        // deferred font definitions become active (see install_fonts).
+        let shutter_fonts_active = shutter_theme::install_fonts(ui.ctx());
+        let title_family = if shutter_fonts_active {
+            egui::FontFamily::Name(shutter_theme::TITLE_FAMILY.into())
+        } else {
+            egui::FontFamily::Proportional
+        };
         let band = egui::Frame::NONE
             .fill(shutter_theme::STATUS_BAR)
             .inner_margin(egui::Margin::symmetric(10, 6));
         let band_resp = band.show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Rust Encoder").strong().color(shutter_theme::C225).size(20.0));
+                // Title group: labels only, so the drag region behind it
+                // receives the presses (Shutter: Magneto PLAIN 17, #EBEBF0).
+                let title_group = ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Rust Encoder")
+                            .family(title_family.clone())
+                            .color(shutter_theme::EBEBF0)
+                            .size(18.0),
+                    );
                 ui.label(egui::RichText::new("Media encoder").small());
                 ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).small().color(shutter_theme::C120));
                 ui.separator();
+                });
+                // Dragging the title area moves the undecorated window.
+                shutter_theme::drag_region(
+                    ui,
+                    title_group.response.rect,
+                    ui.id().with("titlebar-drag"),
+                );
                 // Dependency status shares the row with the title.
                 self.dependencies_ui(ui);
-                // Overflow menu: keeps the header a single row.
+                // Overflow menu + window controls, right-aligned (added
+                // first = right-most, so close ends up at the far right).
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let maximized = ui.ctx().input(|input| {
+                        input
+                            .raw
+                            .viewports
+                            .get(&egui::ViewportId::ROOT)
+                            .and_then(|info| info.maximized)
+                    }).unwrap_or(false);
+                    if shutter_theme::window_control(ui, shutter_theme::WindowControl::Close) {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if shutter_theme::window_control(
+                        ui,
+                        if maximized {
+                            shutter_theme::WindowControl::Restore
+                        } else {
+                            shutter_theme::WindowControl::Maximize
+                        },
+                    ) {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    if shutter_theme::window_control(ui, shutter_theme::WindowControl::Minimize) {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
                     self.profile_menu(ui);
                 });
             });
@@ -3875,6 +3926,11 @@ impl eframe::App for EncoderApp {
             .map(|file| file.path().to_path_buf()).collect());
         if !dropped_files.is_empty() { self.add_files(dropped_files); }
         shutter_theme::apply(ui.ctx(), self.settings.dark_theme);
+
+        // Shutter chrome: round the window corners on Windows 11 (a silent
+        // no-op on Windows 10 or when the handle cannot be found). The window
+        // itself is undecorated at creation time (main.rs).
+        shutter_theme::apply_rounded_corners("Rust Encoder");
 
         self.tick_playback();
         // Shutter-inspired wide workspace: queue/function | preview | settings.
