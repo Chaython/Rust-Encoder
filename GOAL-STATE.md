@@ -94,7 +94,31 @@ d  died QUOTA/429 with zero edits, scope verified clean; google-secondary unavai
 After T3 gate passes: mark goal complete OR continue parity backlog (12-bit output,
 more containers MXF/AVI/TS for rewrap, GPU capability matrix, two-pass AV1, ...).
 
-## Prior goal history (abbreviated)
+## Post-goal bug fixes (2026-12-20 ~04:00, user-reported)
+1. Title-bar drag: FIXED b4f70ba (whole band draggable; controls stay topmost).
+2. 'Unable to save settings: Access is denied (os error 5)': app's one-shot
+   tmp+rename save hit transient AV/lock contention (app saves had been failing
+   since startup; pwsh writes succeeded). FIXED 1439fe2: save_settings_bytes now
+   retries 3x with 100/200/300ms backoff. Lib tests 133/0/1 green.
+   NOTE: Lead's rename repro test clobbered %APPDATA%\rust-encoder\settings.json;
+   reconstructed with Shutter-Library ffmpeg/ffprobe paths + dark_theme (verified
+   parses, paths exist). queue.json untouched. Running app (PID 25068) still holds
+   in-memory settings; if it ever saves successfully it rewrites the file.
+3+4. Preview: 'could not decode preview' at EOF (should hold final frame) and
+   delayed frame-step scrolling (should be instant): prevfix + stepfix children BOTH
+   died of context exhaustion with ZERO diffs (app.rs exploration too heavy).
+   Error ladder: context overflow -> Local. Lead implemented inline:
+   - EOF: 7e7d035 — PreviewReady Err holds last frame; clamp_preview_seconds snaps
+     requests ~2 frames before end (unit-tested).
+   - Frame-step: 8544eeb — PreviewFrameCache (bounded 48, pos-ms -> RGBA) fed by
+     native frames + ALL thumbnail results (caching hoisted above the PreviewReady
+     gate so prefetch results survive); steps paint instantly on hit, keep current
+     frame on miss, prefetch next frame; ensure_preview skips redundant re-decodes.
+     Lead review caught a real bug (prefetch results were dropped by the gate) before
+     commit. Suite 200/0/1 (one integration flake re-ran green). No gate child: no
+     merged teammate work existed; Lead self-review + independent re-run instead.
+
+## Post-goal bug fixes placeholder## Prior goal history (abbreviated)
 goal-2e9c38f6 COMPLETE 2026-12-20: 187/0/1 tests, .enc import, visual identity
 user-confirmed (chrome, layout, pause fix 0c55405, idle preview a8b19e7, BMP pipes
 204e485). Full detail in git history and earlier session logs.
