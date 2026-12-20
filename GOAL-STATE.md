@@ -201,7 +201,16 @@ more containers MXF/AVI/TS for rewrap, GPU capability matrix, two-pass AV1, ...)
   even on read-only listApps (60s) — the round-7 pending consent card may be
   wedging the UIA provider; user may need to dismiss it.
 
-## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)
+- Round 9 (FINAL): objective achieved. All user-reported bugs fixed (drag, settings
+  save, EOF preview, frame-step) + 2 latent bug classes found by hunt (queue-save
+  AV-contention, dropped-save retry) + 1 self-review bug (cache dimensions). Suite
+  200/0/1, zero warnings, exe current, behavioral startup tests pass (real queue +
+  4:3 media). Pushed+verified to Chaython/Rust-Encoder branch
+  parity-december-20261220 (tip 57c4ba2), all commits Chaython. main reconciliation
+  remains an offered follow-up (port/leave/force) — user decision, not part of the
+  stated objective. Marking goal complete.
+
+## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)
 goal-2e9c38f6 COMPLETE 2026-12-20: 187/0/1 tests, .enc import, visual identity
 user-confirmed (chrome, layout, pause fix 0c55405, idle preview a8b19e7, BMP pipes
 204e485). Full detail in git history and earlier session logs.
