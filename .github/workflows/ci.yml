@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, "parity-**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build & test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked
+      - name: Test
+        # FFmpeg-dependent integration tests skip gracefully when FFmpeg
+        # is absent (they resolve it from PATH and return early), so CI
+        # stays deterministic without installing toolchains.
+        run: cargo test --locked

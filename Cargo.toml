@@ -1,6 +1,6 @@
 [package]
 name = "rust-encoder"
-version = "0.9.2"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Rust-native desktop media transcoder and batch converter"
