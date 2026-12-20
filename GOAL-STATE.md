@@ -118,7 +118,22 @@ more containers MXF/AVI/TS for rewrap, GPU capability matrix, two-pass AV1, ...)
      commit. Suite 200/0/1 (one integration flake re-ran green). No gate child: no
      merged teammate work existed; Lead self-review + independent re-run instead.
 
-## Post-goal bug fixes placeholder## Prior goal history (abbreviated)
+## Post-goal bug fixes placeholder## Goal goal-4f911538 round log (bug hunt + push)
+- Round 1: found+fixed 3 latent bug classes (0b37226): queue persistence had the
+  same one-shot tmp+rename AV-contention bug as settings (errors swallowed with
+  let _) -> now shares model::write_atomic_with_retry; save_when_idle dropped
+  saves on failure (dirty_since cleared) -> re-arms and retries; 3 integration
+  fixture commands ignored ExitStatus -> assert!; 2 dead palette consts marked.
+  Suite 200/0/1, zero warnings. Exe rebuilt (4:58:54). App no longer running.
+- PUSH PENDING: clone has NO git remote (git remote -v empty). README references
+  .github/workflows/build.yml + 'builds of main' but branch here is master.
+  ask_user_question for destination TIMED OUT (120s, user absent). Next round:
+  retry the question (options: existing URL / gh create private repo / local path);
+  gh CLI 2.108.0 available. All commits authored Chaython (verified).
+- 'Find other bugs' is iterative: next candidates -> scan let _ = io-swallow sites,
+  UI-path unwraps, preview-cache edge cases (job switch during prefetch in flight).
+
+## Prior goal history (abbreviated)
 goal-2e9c38f6 COMPLETE 2026-12-20: 187/0/1 tests, .enc import, visual identity
 user-confirmed (chrome, layout, pause fix 0c55405, idle preview a8b19e7, BMP pipes
 204e485). Full detail in git history and earlier session logs.
