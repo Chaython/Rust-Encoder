@@ -1366,36 +1366,36 @@ fn av_start_drift_measures_delayed_audio() {
     fs::create_dir_all(&dir).unwrap();
     // Clean file: audio and video start together.
     let clean = dir.join("clean.mp4");
-    Command::new("ffmpeg").args([
+    assert!(Command::new("ffmpeg").args([
         "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
         "-f", "lavfi", "-i", "testsrc=duration=2:rate=10",
         "-f", "lavfi", "-i", "sine=440:duration=2",
         "-map", "0:v", "-map", "1:a",
         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
         "-c:a", "aac", &clean.to_string_lossy(),
-    ]).status().unwrap().success();
+    ]).status().unwrap().success(), "clean A/V fixture generation failed");
 
     // Delayed file: itsoffset shifts the audio stream's own timestamps,
     // which is what a real sync problem looks like in start_time (adelay
     // would only pad silence and keep the timestamps aligned).
     let delayed = dir.join("delayed.mp4");
-    Command::new("ffmpeg").args([
+    assert!(Command::new("ffmpeg").args([
         "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
         "-f", "lavfi", "-i", "testsrc=duration=2:rate=10",
         "-itsoffset", "0.5", "-f", "lavfi", "-i", "sine=440:duration=1.5",
         "-map", "0:v", "-map", "1:a",
         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
         "-c:a", "aac", &delayed.to_string_lossy(),
-    ]).status().unwrap().success();
+    ]).status().unwrap().success(), "delayed A/V fixture generation failed");
 
     // Video-only file: sync is honestly reported as not measurable.
     let silent = dir.join("silent.mp4");
-    Command::new("ffmpeg").args([
+    assert!(Command::new("ffmpeg").args([
         "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
         "-f", "lavfi", "-i", "testsrc=duration=1:rate=10",
         "-map", "0:v", "-c:v", "libx264", "-preset", "ultrafast",
         "-pix_fmt", "yuv420p", &silent.to_string_lossy(),
-    ]).status().unwrap().success();
+    ]).status().unwrap().success(), "video-only fixture generation failed");
 
     let clean_drift = rust_encoder::media::av_start_drift(Path::new("ffprobe"), &clean)
         .unwrap().expect("clean fixture must have both streams");

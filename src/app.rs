@@ -104,9 +104,10 @@ fn persist_queue_at(path: &Path, jobs: &[Job]) -> std::io::Result<()> {
             },
         }).collect();
     let content = serde_json::to_string_pretty(&pending)?;
-    // Atomic replace so a crash mid-write can never corrupt recovery.
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, content).and_then(|_| std::fs::rename(&temp, &path))
+    // Atomic replace with retry (antivirus can hold the file briefly after a
+    // scan) so a crash mid-write can never corrupt recovery and a transient
+    // access-denied cannot silently drop a queue update.
+    model::write_atomic_with_retry(&path, content.as_bytes())
 }
 
 fn persist_queue(jobs: &[Job]) {
@@ -836,8 +837,12 @@ impl EncoderApp {
             if since.elapsed() >= Duration::from_millis(400) {
                 if let Err(error) = model::save_settings(&self.settings) {
                     self.notice = format!("Unable to save settings: {error}");
+                    // Re-arm the debounce instead of dropping the save: the
+                    // next idle tick retries until it succeeds.
+                    self.dirty_since = Some(Instant::now());
+                } else {
+                    self.dirty_since = None;
                 }
-                self.dirty_since = None;
             } else {
                 ctx.request_repaint_after(Duration::from_millis(420));
             }

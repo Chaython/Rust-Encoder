@@ -829,18 +829,19 @@ pub fn save_settings(settings: &Settings) -> std::io::Result<()> {
     let path = settings_path().ok_or(std::io::Error::other("config directory unavailable"))?;
     if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
     let content = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
-    save_settings_bytes(&path, &content)
+    write_atomic_with_retry(&path, &content)
 }
 
-/// Rename replaces the destination on modern Windows and Unix. In particular,
-/// never delete the previous settings before the replacement: if replacement
-/// fails (e.g. antivirus holds the file), the old settings remain intact.
+/// Atomic file replace with retry. Rename replaces the destination on modern
+/// Windows and Unix; the previous file is never deleted before the replacement,
+/// so a failed replace (e.g. antivirus holds the file) leaves old content intact.
 ///
-/// Antivirus/Defender can hold a brief handle on the file it just scanned, so a
+/// Antivirus/Defender can hold a brief handle on a file it just scanned, so a
 /// single-shot atomic save can fail with `Access is denied (os error 5)` right
 /// after an earlier save. Retry a few times with a short backoff before giving
-/// up; the last error is what the caller reports.
-fn save_settings_bytes(path: &Path, content: &[u8]) -> std::io::Result<()> {
+/// up; the last error is what the caller reports. Shared by the settings and
+/// queue persistence paths.
+pub fn write_atomic_with_retry(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     let mut last_err = std::fs::write(&tmp, content).err();
     if last_err.is_none() {
@@ -883,7 +884,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("settings.json");
         std::fs::write(&path, br#"{"preset":"H264"}"#).unwrap();
-        save_settings_bytes(&path, br#"{"preset":"Flac"}"#).unwrap();
+        write_atomic_with_retry(&path, br#"{"preset":"Flac"}"#).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), br#"{"preset":"Flac"}"#);
         let _ = std::fs::remove_dir_all(root);
     }

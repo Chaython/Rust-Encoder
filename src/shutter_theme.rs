@@ -332,10 +332,12 @@ pub const THEME_COLOR: Color32 = Color32::from_rgb(102, 158, 204);
 /// Darken #346C9A
 pub const DARKEN: Color32 = Color32::from_rgb(52, 108, 154);
 
-/// Highlight #81C6FD
+/// Highlight #81C6FD (Shutter palette reference; not yet wired into a widget)
+#[allow(dead_code)]
 pub const HIGHLIGHT: Color32 = Color32::from_rgb(129, 198, 253);
 
-/// Error red #E64B3C
+/// Error red #E64B3C (Shutter palette reference; not yet wired into a widget)
+#[allow(dead_code)]
 pub const RED: Color32 = Color32::from_rgb(230, 75, 60);
 
 /// Status/top bar #232328
