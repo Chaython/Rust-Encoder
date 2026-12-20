@@ -157,13 +157,16 @@ pub fn thumbnail_file_at(ffmpeg: &Path, path: &Path, seek_seconds: f64) -> Resul
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-ss"])
         .arg(format!("{seek_seconds:.3}"))
         .arg("-i").arg(path)
-        .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=640:-2", "-f", "image2pipe", "-vcodec", "png", "pipe:1"])
+        // BMP instead of PNG: the image2pipe BMP encoder ships in every FFmpeg
+        // build (the auto-downloaded minimal builds lack PNG), and it is
+        // lossless, so preview frames stay pixel-exact.
+        .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=640:-2", "-f", "image2pipe", "-vcodec", "bmp", "pipe:1"])
         .output()
         .map_err(|e| format!("Could not start preview generator: {e}"))?;
     if !output.status.success() {
         return Err(format!("Preview unavailable: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
-    let img = image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Png)
+    let img = image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Bmp)
         .map_err(|e| format!("Could not decode preview: {e}"))?.to_rgba8();
     let (width, height) = img.dimensions();
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
@@ -182,7 +185,7 @@ const WAVEFORM_WIDTH: u32 = 900;
 const WAVEFORM_TOTAL_HEIGHT: u32 = 120;
 
 /// Render one waveform lane per audio stream, stacked into one bounded
-/// 900px-wide PNG in the FFmpeg worker, never on the UI thread. Each lane
+/// 900px-wide BMP in the FFmpeg worker, never on the UI thread. Each lane
 /// uses its own palette color so tracks stay readable side by side; more
 /// than eight tracks are truncated to the first eight.
 pub fn waveform_file(ffmpeg: &Path, path: &Path, tracks: usize) -> Result<Thumbnail, String> {
@@ -209,13 +212,13 @@ pub fn waveform_file(ffmpeg: &Path, path: &Path, tracks: usize) -> Result<Thumbn
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)
         .args(["-filter_complex", &filter,
-            "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"])
+            "-frames:v", "1", "-f", "image2pipe", "-vcodec", "bmp", "pipe:1"])
         .output()
         .map_err(|e| format!("Could not start waveform generator: {e}"))?;
     if !output.status.success() {
         return Err(format!("Waveform unavailable: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
-    let img = image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Png)
+    let img = image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Bmp)
         .map_err(|e| format!("Cannot decode waveform: {e}"))?.to_rgba8();
     let (width, height) = img.dimensions();
     let expected_height = lane_height * lanes as u32;
