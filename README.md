@@ -102,7 +102,7 @@ Shutter Encoder stores transition lengths as **frame counts**; `.enc` imports tr
 
 ## Importing Shutter Encoder presets (.enc)
 
-Use **Import Shutter preset…** in the main toolbar to select an existing Shutter Encoder `.enc` preset. These files are XML documents containing saved UI component names and values; they are **not** Rust Encoder JSON profiles. You can find Shutter Encoder's user presets in the `Documents/Shutter Encoder/Functions` directory on typical installations.
+Use **Import Shutter preset…** in the header's **•••** overflow menu to select an existing Shutter Encoder `.enc` preset. These files are XML documents containing saved UI component names and values; they are **not** Rust Encoder JSON profiles. You can find Shutter Encoder's user presets in the `Documents/Shutter Encoder/Functions` directory on typical installations.
 
 Import is **best effort, not full parity**. Currently mapped: H.264, H.265, AV1, VP9, ProRes, DNxHR and several audio functions; recognized hardware choices; MP4 faststart, audio normalization, audio bitrate, numeric target/peak video bitrates, compatible two-pass mode, GOP length, deinterlacing, forced 48 kHz audio resampling, configurable -31 to -5 LUFS normalization, rotation (including -90°), horizontal mirroring, compatible audio/video fade-in transitions, broadcast-range video limiting, four detail/grain/denoise/exposure filters, and conform frame rates. Fractional conform rates 23.98, 29.97 and 59.94 FPS are imported as exact 24000/1001, 30000/1001 and 60000/1001 ratios. Unsupported functions are refused. Existing output folder, FFmpeg/FFprobe/FFplay paths, and UI preferences are preserved; active encodes are unaffected. The original `.enc` file is read-only and never rewritten. A result message lists mapped settings and **all unmapped enabled checkbox controls** found in the XML, rather than only a small predefined list. The importer also explicitly warns for active fades, audio offsets, audio mixing/splitting, custom audio codec overrides, advanced color filters, crops, output/tune/level/quality overrides, and other non-equivalent processing controls. Non-checkbox values that cannot be mapped may still need manual review.
 
@@ -114,7 +114,7 @@ Import is **best effort, not full parity**. Currently mapped: H.264, H.265, AV1,
 2. Choose a function. Current settings apply to queued jobs. Active and completed jobs are unaffected by later changes.
 3. Optionally configure video and audio streams, filters, trim and destination. If transcoding with hardware, verify your FFmpeg encoder list with `ffmpeg -encoders`.
 4. Start function. A queued job gets a unique name such as `_h264.mp4`; failed/cancelled partial files are not committed as outputs.
-5. Use *Save profile* and *Load profile* to exchange JSON profiles; settings also persist automatically.
+5. Use *Save profile* and *Load profile* (both in the header's **•••** overflow menu) to exchange JSON profiles; settings also persist automatically.
 
 ## License
 
@@ -123,6 +123,7 @@ Rust Encoder source is GPL-3.0-or-later; see [LICENSE](LICENSE). It is not affil
 ## Timeline and media inspection
 
 - Click or drag the timeline to seek a source file. Step forward/back by the probed frame duration; playback previews up to 4 silent still frames per second, decoded asynchronously via FFmpeg.
+- The right pane switches between **Encoding settings** and **Media info**: the media view lists the General, Video, Audio and subtitle details FFprobe already reported for the selected file — duration, container, codecs, resolution, frame rate, color tags and channel layout. Selecting another file updates it; nothing is probed twice.
 - Mark In, Mark Out or clear the selection directly on the timeline. Marks update shared trim settings for all queued jobs; running jobs do not change. Stream-copy cuts remain keyframe-inexact.
 - An FFmpeg `showwavespic` waveform of the first audio stream appears under the preview. Waveform generation runs off the GUI thread and can take time for long media.
 - **Synchronized audio/video preview:** use **Play A/V (FFplay window)** from the timeline. Rust Encoder discovers FFplay beside the configured FFmpeg, beside the application, or in PATH; an explicit FFplay path can also be set under **External tools**. The external player starts at the timeline playhead and stops at the selected Out point, and is stopped when changing files or closing Rust Encoder. Playback controls within the FFplay window remain separate from the egui timeline.

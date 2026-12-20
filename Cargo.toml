@@ -1,6 +1,6 @@
 [package]
 name = "rust-encoder"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Rust-native desktop media transcoder and batch converter"
@@ -14,7 +14,7 @@ serde_json = "1.0"
 roxmltree = "0.20"
 crossbeam-channel = "0.5"
 dirs = "6.0"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 rodio = { version = "=0.21.1", default-features = false, features = ["playback"] }
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 sha2 = "0.10"

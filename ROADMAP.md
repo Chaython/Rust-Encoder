@@ -11,7 +11,9 @@ See [FEATURE_PARITY.md](FEATURE_PARITY.md) for a more granular list. A checked e
 - [x] YADIF deinterlace, HQDN3D denoise, sharpen, basic color adjustments; mono/stereo/sample-rate conversion and audio gain
 - [x] Manual H.264/H.265 GPU encoder selections; saved JSON profiles
 - [ ] Verified UI workflow at multiple resolutions, DPI and real OS themes
-- [ ] Color space, 10/12-bit, HDR metadata, LUTs, subtitle burn-in, watermark, advanced deinterlace cadence
+- [x] Color management: LUT grading, HDR→SDR tone mapping (incl. untagged sources), BT.709/BT.2020 conversion with retagging, HDR10 mastering/CLL metadata
+- [x] Watermark overlay (position/scale/opacity), motion-compensated frame interpolation, CFR/VFR mode
+- [ ] 12-bit output, advanced deinterlace cadence
 - [ ] GPU capability detection, parameter compatibility/fallback and 2-pass normalization
 - [ ] More codecs, containers, formats, professional profiles, caption workflows
 
@@ -24,19 +26,31 @@ See [FEATURE_PARITY.md](FEATURE_PARITY.md) for a more granular list. A checked e
 - [x] Playback Pause/Resume with playhead preservation; allow audio to finish after video EOF
 - [x] Audio-clock frame staging without overwriting the next frame before presentation
 - [x] PCM sample-count playhead ignores decoder-underrun silence (output-device latency still needs calibration)
-- [ ] Verified presentation-time-aware native A/V synchronization, multi-track waveforms and multi-point editing
-- [ ] Frame-accurate cuts, EDL/XML/project interchange, retiming and merge pipelines
-- [ ] Advanced detection thresholds, offline detection, VMAF and comparative analysis
-- [ ] Audio track replacement, merging, separation and multi-track control
-- [ ] Image sequences, still batch, RAW/EXIF, professional image workflows
-- [ ] Download integrations, transcription/translation and AI imaging utilities
+- [x] Multitrack waveform display (stacked palette lanes, honest captions) and A/V start-drift check from FFprobe start times
+- [x] On-screen GUI verification under Xvfb: watch-folder queueing, queue restore across restarts, preview thumbnail, single- and three-lane waveforms, sync button, settings persistence (two real bugs found and fixed)
+- [x] Interactive E2E under Xvfb: a real click on Start ran a real encode (valid H.264/AAC output, queue drained)
+- [x] Fixed window background not following the theme: eframe 0.36's default clear color is near-black, which left the light theme drawing light widgets on a dark window; clear_color now follows panel_fill (found via E2E screenshots, fixed and unit-tested)
+- [ ] Click-driven A/V-sync measurement in the GUI (button renders and the pipeline is tested; the synthetic click could not be landed headlessly)
+- [ ] Verified presentation-time-aware native A/V synchronization and multi-point editing (audio output and screen readers remain unverifiable in the sandbox)
+- [x] Multi-cut EDL merged export (trim+concat with A/V alignment), track metadata editor, MOV rewrap
+- [x] Cut without re-encoding (stream copy) — keyframe-snapped start/end trims
+- [ ] XML/EDL project interchange, retiming, more rewrap containers
+- [x] Adjustable detection thresholds (noise floor, black pixel share, minimum event length)
+- [ ] Offline detection, VMAF and comparative analysis
+- [x] Audio track replacement, merging, per-channel pan remix/gains, split-per-channel export and accurate two-pass loudness; separation/stem tools remain open
+- [x] Image sequences: PNG/JPEG/TIFF export (filters + collisions verified), numbered-frame import with demuxer rate
+- [ ] Still batch, RAW/EXIF (needs exiftool), professional image workflows
+- [x] yt-dlp URL download-to-queue (plumbing verified against a scripted yt-dlp double)
+- [ ] Transcription/translation and AI imaging utilities (need local models)
 
 ## Release quality
 - [x] Win/macOS/Linux build, tests, release artifact packaging and executable startup check
 - [x] FFmpeg integration test for representative basic operations (Linux CI)
 - [ ] Integration test corpus across supported formats, codecs, languages, GPUs and edge cases
 - [ ] Bundled dependency options, offline packaging, native installers and code signing/notarization
-- [ ] Crash recovery, queue persistence, updates, keyboard accessibility, localization
+- [x] Copy-the-FFmpeg-command scripting aid per queued job (POSIX-quoted, shell round-trip verified)
+- [x] Watch folders (two-scan stability, media filter) and queue persistence/recovery with own-options restore
+- [ ] Crash recovery beyond the queue, updates, keyboard accessibility, localization
 
 ## Usability and performance work
 - [x] Responsive wide-screen queue / preview / options layout inspired by Shutter Encoder, plus searchable compact queues and grouped functions

@@ -45,11 +45,22 @@ pub fn import_xml(xml: &str, base: &Settings) -> Result<ImportResult, String> {
             .ok_or("Shutter preset is missing Settings")?
     };
     let mut values = HashMap::new();
-    for component in settings_node.descendants().filter(|n| n.has_tag_name("Component")) {
-        let child = |name| component.children().find(|c| c.has_tag_name(name))
-            .and_then(|c| c.text()).map(str::trim);
-        if let (Some(name), Some(value)) = (child("Name"), child("Value")) {
-            values.insert(name.to_owned(), value.to_owned());
+    let mut collect_components = |node: &roxmltree::Node| {
+        for component in node.descendants().filter(|n| n.has_tag_name("Component")) {
+            let child = |name| component.children().find(|c| c.has_tag_name(name))
+                .and_then(|c| c.text()).map(str::trim);
+            if let (Some(name), Some(value)) = (child("Name"), child("Value")) {
+                values.insert(name.to_owned(), value.to_owned());
+            }
+        }
+    };
+    collect_components(&settings_node);
+    // The watermark path and position are saved in a sibling <Watermark>
+    // section under <Shutter>, not inside <Settings>, so read it too when
+    // the document uses the Shutter wrapper.
+    if !is_settings {
+        if let Some(watermark_node) = root.children().find(|child| child.has_tag_name("Watermark")) {
+            collect_components(&watermark_node);
         }
     }
     if values.is_empty() { return Err("No Shutter Encoder components found".into()); }
@@ -62,22 +73,63 @@ pub fn import_xml(xml: &str, base: &Settings) -> Result<ImportResult, String> {
     // as H.264 merely because that happens to be the default.
     let function = get("comboFonctions")
         .ok_or("Preset does not contain a comboFonctions entry")?;
+    // Shutter function display strings are localized (en.properties / fr.properties) and
+    // can carry spacing, punctuation and case variations. Normalize defensively but keep
+    // every alias explicit so an unfamiliar string never silently lands on the wrong codec.
     let preset = match function.trim().to_ascii_lowercase().as_str() {
+        // Stream copy / wrapper functions
+        "rewrap" => Preset::Rewrap,
+        "conform" => Preset::Conform,
+        "replace audio" => Preset::ReplaceAudio,
+        // Video codecs (display strings confirmed in Shutter Encoder jar + en.properties)
         "h.264" | "h264" => Preset::H264,
         "h.265" | "h265" | "hevc" => Preset::H265,
+        "h.266" => Preset::H266,
         "av1" => Preset::Av1,
+        "vp8" => Preset::Vp8,
         "vp9" => Preset::Vp9,
+        "mpeg-1" => Preset::Mpeg1,
+        "mpeg-2" => Preset::Mpeg2,
+        "mjpeg" => Preset::Mjpeg,
+        "xvid" => Preset::Xvid,
+        "wmv" => Preset::Wmv,
+        "theora" => Preset::Theora,
+        "avc-intra" | "avc-intra 100" => Preset::AvcIntra,
+        "xdcam hd422" => Preset::XdcamHd422,
+        "xdcam hd 35" => Preset::XdcamHd35,
+        "blu-ray" | "bluray" => Preset::Bluray,
+        "dvd" => Preset::Dvd,
+        "ffv1" => Preset::Ffv1,
+        "hap" => Preset::Hap,
+        "gopro cineform" | "cineform" => Preset::CineForm,
+        "xavc" => Preset::Xavc,
+        "xavc long gop" => Preset::XavcLongGop,
         "apple prores" | "prores" => Preset::ProRes,
+        "dnxhd" => Preset::Dnxhd,
         "dnxhr" => Preset::Dnxhr,
+        "uncompressed" => Preset::Uncompressed,
+        // Audio codecs
+        "aiff" => Preset::Aiff,
+        "ac3" => Preset::Ac3,
+        "dolby digital plus" | "eac3" => Preset::Eac3,
+        "dolby truehd" | "truehd" => Preset::TrueHd,
+        "vorbis" => Preset::Vorbis,
         "flac" => Preset::Flac,
         "wav" => Preset::Wav,
         "mp3" => Preset::Mp3,
         "aac" => Preset::Aac,
         "opus" => Preset::Opus,
-        _ => return Err(format!("Unsupported Shutter Encoder function: {function}")),
+        // Shutter's 'Cut without re-encoding' (functionCut): stream-copy trim that
+        // can only land on keyframes. Mapped now that Preset::Cut exists (task-1).
+        "cut without re-encoding" => Preset::Cut,
+        // Deliberately left unmapped: ambiguous AI/online-only functions.
+        _ => return Err(format!("Unsupported Shutter Encoder function: {function} (not supported by this build)")),
     };
     settings.preset = preset;
     applied.push(format!("Function: {function}"));
+    // ReplaceAudio needs a replacement audio file; when the base settings do not
+    // carry one, the validate_options call below fails first with that exact reason,
+    // and when they do, the selection is already in place — so no extra note is needed.
     // Legacy components store UI display strings. Keep only values we can
     // confidently translate and report the remainder to the user.
     if let Some(accel) = get("comboAccel") {
@@ -359,11 +411,86 @@ pub fn import_xml(xml: &str, base: &Settings) -> Result<ImportResult, String> {
         settings.deinterlace = true;
         applied.push("Deinterlacing".into());
     }
+    // Per-channel exports run through the dedicated Split audio function;
+    // the queue expands channels per file, so a saved preset cannot freeze it.
+    if get("caseSplitAudio") == Some("true") {
+        skipped.push("caseSplitAudio: queue files with the Split audio function".into());
+    }
+    // Per-channel Shutter mixage maps to the pan-based channel gains, but the
+    // legacy XML stores no per-channel slider values we can trust blindly.
+    if get("caseMixAudio") == Some("true") {
+        skipped.push("caseMixAudio: set Channel remix gains manually".into());
+    }
+    // Shutter's thread count maps directly to FFmpeg's -threads; 0 means
+    // automatic. The value is clamped to u8, matching our Settings type.
+    if let Some(value) = get("txtThreads") {
+        match value.trim().parse::<u32>() {
+            Ok(n) if n <= u8::MAX as u32 => {
+                settings.encoder_threads = n as u8;
+                applied.push(format!("Encoder threads: {n}"));
+            }
+            _ => skipped.push(format!("Unsupported thread count: {value}")),
+        }
+    }
+    // Shutter's watermark: the checkbox gates the feature; the image path and
+    // 9-position grid are stored in the sibling <Watermark> section, while
+    // size (percent) and opacity (1-100) are saved under <Settings>.
+    // All map 1:1 to Rust's watermark fields.
+    if get("caseAddWatermark") == Some("true") {
+        if let Some(path) = get("watermarkFile") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                settings.watermark_path = trimmed.to_owned();
+                applied.push(format!("Watermark path: {trimmed}"));
+            } else {
+                skipped.push("Watermark enabled but no image path saved".into());
+            }
+        }
+        if let Some(pos) = get("watermarkPreset") {
+            let position = match pos.trim() {
+                "watermarkTopLeft" => Some(0),
+                "watermarkTop" => Some(1),
+                "watermarkTopRight" => Some(2),
+                "watermarkLeft" => Some(3),
+                "watermarkCenter" => Some(4),
+                "watermarkRight" => Some(5),
+                "watermarkBottomLeft" => Some(6),
+                "watermarkBottom" => Some(7),
+                "watermarkBottomRight" => Some(8),
+                other => {
+                    skipped.push(format!("Unrecognized watermark position: {other}"));
+                    None
+                }
+            };
+            if let Some(p) = position {
+                settings.watermark_position = p;
+                applied.push(format!("Watermark position: {p}"));
+            }
+        }
+    }
+    if let Some(value) = get("textWatermarkSize") {
+        match value.trim().parse::<u8>() {
+            Ok(pct) if (1..=100).contains(&pct) => {
+                settings.watermark_scale_percent = pct;
+                applied.push(format!("Watermark scale: {pct}%"));
+            }
+            _ => skipped.push(format!("Unsupported watermark scale: {value}")),
+        }
+    }
+    if let Some(value) = get("textWatermarkOpacity") {
+        match value.trim().parse::<u8>() {
+            Ok(pct) if (1..=100).contains(&pct) => {
+                settings.watermark_opacity = pct;
+                applied.push(format!("Watermark opacity: {pct}%"));
+            }
+            _ => skipped.push(format!("Unsupported watermark opacity: {value}")),
+        }
+    }
     // Catch additional non-checkbox features that are explicitly enabled but
     // have no equivalent yet. Saved Swing snapshots include disabled controls
     // and selected UI defaults; only active values should trigger warnings.
     const UNSUPPORTED_ACTIVE_OPTIONS: &[&str] = &[
-        "caseMixAudio", "caseSplitAudio", "caseConvertAudioFramerate", "caseForceTune",
+        "caseConvertAudioFramerate", "caseForceTune",
         "caseForceLevel", "caseForceOutput", "caseForcePreset",
         "caseForceQuality", "caseForceSpeed", "caseForcerEntrelacement",
         "caseForcerInversion", "caseForcerDAR", "caseSequenceFPS",
@@ -383,7 +510,7 @@ pub fn import_xml(xml: &str, base: &Settings) -> Result<ImportResult, String> {
         "caseRotate", "caseMiror", "caseChangeAudioCodec", "caseAudioOffset",
         "caseVideoFadeIn", "caseAudioFadeIn", "caseVideoFadeOut", "caseAudioFadeOut",
         "caseLimiter", "caseDetails", "caseAddGrain",
-        "caseDenoise", "caseSmoothExposure",
+        "caseDenoise", "caseSmoothExposure", "caseMixAudio", "caseSplitAudio", "caseAddWatermark",
     ];
     for component in settings_node.descendants().filter(|n| n.has_tag_name("Component")) {
         let child = |tag| component.children().find(|c| c.has_tag_name(tag))
@@ -665,8 +792,281 @@ mod tests {
     }
     #[test]
     fn refuses_unknown_function_and_entity_declaration() {
-        let xml = "<Settings><Component><Name>comboFonctions</Name><Value>H.266</Value></Component></Settings>";
+        let xml = "<Settings><Component><Name>comboFonctions</Name><Value>Web video</Value></Component></Settings>";
         assert!(import_xml(xml, &Settings::default()).is_err());
         assert!(import_xml("<!DOCTYPE a [<!ENTITY x SYSTEM 'file:///tmp/x'>]><a/>", &Settings::default()).is_err());
+    }
+
+    #[test]
+    fn maps_shutter_thread_count_to_encoder_threads() {
+        let xml = r#"<Shutter><Settings>
+            <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+            <Component><Name>txtThreads</Name><Value>8</Value></Component>
+        </Settings></Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.encoder_threads, 8);
+        assert!(result.applied.iter().any(|s| s.contains("Encoder threads: 8")));
+    }
+
+    #[test]
+    fn accepts_zero_thread_count_as_automatic() {
+        let xml = r#"<Shutter><Settings>
+            <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+            <Component><Name>txtThreads</Name><Value>0</Value></Component>
+        </Settings></Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.encoder_threads, 0);
+    }
+
+    #[test]
+    fn rejects_out_of_range_thread_count() {
+        let xml = r#"<Shutter><Settings>
+            <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+            <Component><Name>txtThreads</Name><Value>999</Value></Component>
+        </Settings></Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.encoder_threads, 0);
+        assert!(result.skipped.iter().any(|s| s.contains("Unsupported thread count")));
+    }
+
+    #[test]
+    fn accepts_normalization_targets_within_supported_range() {
+        let xml = |target: &str| format!(
+            "<Shutter><Settings><Component><Name>comboFonctions</Name><Value>H.264</Value></Component><Component><Name>caseNormalizeAudio</Name><Value>true</Value></Component><Component><Name>comboNormalizeAudio</Name><Value>{target}</Value></Component></Settings></Shutter>");
+        // Java's UI low edge (-30 LUFS) is within the supported range.
+        let low = import_xml(&xml("-30 LUFS"), &Settings::default()).unwrap();
+        assert!(low.settings.normalize_audio);
+        assert_eq!(low.settings.normalization_target_lufs, -30);
+        // Rust's supported high edge (-5 LUFS).
+        let high = import_xml(&xml("-5 LUFS"), &Settings::default()).unwrap();
+        assert!(high.settings.normalize_audio);
+        assert_eq!(high.settings.normalization_target_lufs, -5);
+    }
+
+    #[test]
+    fn imports_a_full_preset_with_many_mapped_settings() {
+        let xml = r#"<Shutter><Settings>
+            <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseFastStart</Name><Value>true</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseGOP</Name><Value>true</Value></Component>
+            <Component><Name>gopSize</Name><Value>48</Value></Component>
+            <Component><Name>debitVideo</Name><Value>2500</Value></Component>
+            <Component><Name>maximumBitrate</Name><Value>4000</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseNormalizeAudio</Name><Value>true</Value></Component>
+            <Component><Name>comboNormalizeAudio</Name><Value>-16 LUFS</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseMiror</Name><Value>true</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseRotate</Name><Value>true</Value></Component>
+            <Component><Name>comboRotate</Name><Value>90</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseForcerDesentrelacement</Name><Value>true</Value></Component>
+            <Component><Name>txtThreads</Name><Value>4</Value></Component>
+        </Settings></Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.preset, Preset::H264);
+        assert!(result.settings.faststart);
+        assert_eq!(result.settings.keyframe_interval, 48);
+        assert!(result.settings.use_video_bitrate);
+        assert_eq!(result.settings.video_bitrate_kbps, 2500);
+        assert_eq!(result.settings.max_video_bitrate_kbps, 4000);
+        assert!(result.settings.normalize_audio);
+        assert_eq!(result.settings.normalization_target_lufs, -16);
+        assert!(result.settings.flip_horizontal);
+        assert_eq!(result.settings.rotate_degrees, 90);
+        assert!(result.settings.deinterlace);
+        assert_eq!(result.settings.encoder_threads, 4);
+        assert!(result.skipped.is_empty());
+    }
+
+    #[test]
+    fn imports_watermark_path_position_scale_and_opacity() {
+        let xml = r#"<Shutter>
+            <Settings>
+                <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+                <Component><Type>JCheckBox</Type><Name>caseAddWatermark</Name><Value>true</Value></Component>
+                <Component><Name>textWatermarkSize</Name><Value>50</Value></Component>
+                <Component><Name>textWatermarkOpacity</Name><Value>75</Value></Component>
+            </Settings>
+            <Watermark>
+                <Component><Name>watermarkFile</Name><Value>/path/to/logo.png</Value></Component>
+                <Component><Name>watermarkPreset</Name><Value>watermarkCenter</Value></Component>
+            </Watermark>
+        </Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.watermark_path, "/path/to/logo.png");
+        assert_eq!(result.settings.watermark_position, 4);
+        assert_eq!(result.settings.watermark_scale_percent, 50);
+        assert_eq!(result.settings.watermark_opacity, 75);
+        assert!(result.applied.iter().any(|s| s.contains("Watermark path")));
+        assert!(result.applied.iter().any(|s| s.contains("Watermark position: 4")));
+        assert!(result.applied.iter().any(|s| s.contains("Watermark scale: 50%")));
+        assert!(result.applied.iter().any(|s| s.contains("Watermark opacity: 75%")));
+        assert!(result.skipped.is_empty());
+    }
+
+    #[test]
+    fn reports_unrecognized_watermark_position() {
+        let xml = r#"<Shutter>
+            <Settings>
+                <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+                <Component><Type>JCheckBox</Type><Name>caseAddWatermark</Name><Value>true</Value></Component>
+            </Settings>
+            <Watermark>
+                <Component><Name>watermarkFile</Name><Value>/path/to/logo.png</Value></Component>
+                <Component><Name>watermarkPreset</Name><Value>watermarkInvalid</Value></Component>
+            </Watermark>
+        </Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.watermark_path, "/path/to/logo.png");
+        assert_eq!(result.settings.watermark_position, 8);
+        assert!(result.skipped.iter().any(|s| s.contains("Unrecognized watermark position")));
+    }
+
+    #[test]
+    fn skips_watermark_when_checkbox_disabled() {
+        let xml = r#"<Shutter>
+            <Settings>
+                <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+                <Component><Type>JCheckBox</Type><Name>caseAddWatermark</Name><Value>false</Value></Component>
+            </Settings>
+            <Watermark>
+                <Component><Name>watermarkFile</Name><Value>/path/to/logo.png</Value></Component>
+                <Component><Name>watermarkPreset</Name><Value>watermarkCenter</Value></Component>
+            </Watermark>
+        </Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.watermark_path, "");
+        assert_eq!(result.settings.watermark_position, 8);
+    }
+
+    #[test]
+    fn skips_watermark_scale_out_of_range() {
+        let xml = r#"<Shutter>
+            <Settings>
+                <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+                <Component><Type>JCheckBox</Type><Name>caseAddWatermark</Name><Value>true</Value></Component>
+                <Component><Name>textWatermarkSize</Name><Value>150</Value></Component>
+            </Settings>
+            <Watermark>
+                <Component><Name>watermarkFile</Name><Value>/path/to/logo.png</Value></Component>
+                <Component><Name>watermarkPreset</Name><Value>watermarkTopLeft</Value></Component>
+            </Watermark>
+        </Shutter>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.watermark_path, "/path/to/logo.png");
+        assert_eq!(result.settings.watermark_position, 0);
+        assert_eq!(result.settings.watermark_scale_percent, 20);
+        assert!(result.skipped.iter().any(|s| s.contains("Unsupported watermark scale")));
+    }
+
+    #[test]
+    fn imports_watermark_from_flat_settings_section() {
+        let xml = r#"<Settings>
+            <Component><Name>comboFonctions</Name><Value>H.264</Value></Component>
+            <Component><Type>JCheckBox</Type><Name>caseAddWatermark</Name><Value>true</Value></Component>
+            <Component><Name>watermarkFile</Name><Value>/path/to/logo.png</Value></Component>
+            <Component><Name>watermarkPreset</Name><Value>watermarkBottomRight</Value></Component>
+            <Component><Name>textWatermarkSize</Name><Value>30</Value></Component>
+            <Component><Name>textWatermarkOpacity</Name><Value>90</Value></Component>
+        </Settings>"#;
+        let result = import_xml(xml, &Settings::default()).unwrap();
+        assert_eq!(result.settings.watermark_path, "/path/to/logo.png");
+        assert_eq!(result.settings.watermark_position, 8);
+        assert_eq!(result.settings.watermark_scale_percent, 30);
+        assert_eq!(result.settings.watermark_opacity, 90);
+        assert!(result.skipped.is_empty());
+    }
+
+    #[test]
+    fn imports_rewrap_family_functions() {
+        let rewrap = r#"<Settings><Component><Name>comboFonctions</Name><Value>Rewrap</Value></Component></Settings>"#;
+        let imported = import_xml(rewrap, &Settings::default()).unwrap();
+        assert_eq!(imported.settings.preset, Preset::Rewrap);
+        assert!(imported.applied.iter().any(|s| s.contains("Rewrap")));
+
+        let conform = r#"<Settings><Component><Name>comboFonctions</Name><Value>Conform</Value></Component></Settings>"#;
+        let imported = import_xml(conform, &Settings::default()).unwrap();
+        assert_eq!(imported.settings.preset, Preset::Conform);
+        assert!(imported.applied.iter().any(|s| s.contains("Conform")));
+
+        let mixed = r#"<Settings><Component><Name>comboFonctions</Name><Value>  ReWrap  </Value></Component></Settings>"#;
+        let imported = import_xml(mixed, &Settings::default()).unwrap();
+        assert_eq!(imported.settings.preset, Preset::Rewrap);
+    }
+
+    #[test]
+    fn imports_replace_audio_is_recognized_but_needs_replacement_file() {
+        let xml = r#"<Settings><Component><Name>comboFonctions</Name><Value>Replace audio</Value></Component></Settings>"#;
+        let result = import_xml(xml, &Settings::default());
+        // ReplaceAudio is a recognized function (not "unsupported"), but import cannot
+        // complete until the user selects a replacement audio file in the app.
+        assert!(matches!(result, Err(ref e) if e.contains("needs a replacement audio file")));
+    }
+
+    #[test]
+    fn imports_video_codec_functions() {
+        let cases = [
+            ("MPEG-1", Preset::Mpeg1),
+            ("MPEG-2", Preset::Mpeg2),
+            ("MJPEG", Preset::Mjpeg),
+            ("Xvid", Preset::Xvid),
+            ("WMV", Preset::Wmv),
+            ("Theora", Preset::Theora),
+            ("AVC-Intra 100", Preset::AvcIntra),
+            ("XDCAM HD422", Preset::XdcamHd422),
+            ("XDCAM HD 35", Preset::XdcamHd35),
+            ("Blu-ray", Preset::Bluray),
+            ("DVD", Preset::Dvd),
+            ("FFV1", Preset::Ffv1),
+            ("HAP", Preset::Hap),
+            ("GoPro CineForm", Preset::CineForm),
+            ("CineForm", Preset::CineForm),
+            ("XAVC", Preset::Xavc),
+            ("XAVC Long GOP", Preset::XavcLongGop),
+            ("H.266", Preset::H266),
+            ("VP8", Preset::Vp8),
+            ("Uncompressed", Preset::Uncompressed),
+        ];
+        for (function, expected) in cases {
+            let xml = format!(r#"<Settings><Component><Name>comboFonctions</Name><Value>{function}</Value></Component></Settings>"#);
+            let imported = import_xml(&xml, &Settings::default()).unwrap_or_else(|e| panic!("{function} failed to import: {e}"));
+            assert_eq!(imported.settings.preset, expected, "function {function}");
+            assert!(imported.applied.iter().any(|s| s.contains(function)), "applied mentions {function}");
+        }
+    }
+
+    #[test]
+    fn imports_audio_codec_functions() {
+        let cases = [
+            ("AIFF", Preset::Aiff),
+            ("AC3", Preset::Ac3),
+            ("Dolby Digital Plus", Preset::Eac3),
+            ("EAC3", Preset::Eac3),
+            ("Dolby TrueHD", Preset::TrueHd),
+            ("TrueHD", Preset::TrueHd),
+            ("Vorbis", Preset::Vorbis),
+        ];
+        for (function, expected) in cases {
+            let xml = format!(r#"<Settings><Component><Name>comboFonctions</Name><Value>{function}</Value></Component></Settings>"#);
+            let imported = import_xml(&xml, &Settings::default()).unwrap_or_else(|e| panic!("{function} failed to import: {e}"));
+            assert_eq!(imported.settings.preset, expected, "function {function}");
+            assert!(imported.applied.iter().any(|s| s.contains(function)), "applied mentions {function}");
+        }
+    }
+
+    #[test]
+    fn refuses_ambiguous_and_ai_only_functions() {
+        for function in ["Web video", "Merge", "Colorize", "Blur faces", "Background remover",
+            "Audio separation", "Video inserts", "Subtitling", "Cut detection",
+            "Media offline detection", "Extract"] {
+            let xml = format!(r#"<Settings><Component><Name>comboFonctions</Name><Value>{function}</Value></Component></Settings>"#);
+            assert!(import_xml(&xml, &Settings::default()).is_err(), "function {function} should be rejected");
+        }
+    }
+
+    #[test]
+    fn imports_cut_without_re_encoding_as_cut_preset() {
+        let xml = r#"<Settings><Component><Name>comboFonctions</Name><Value>Cut without re-encoding</Value></Component></Settings>"#;
+        let result = import_xml(xml, &Settings::default()).expect("Cut preset should import");
+        assert_eq!(result.settings.preset, Preset::Cut);
+        assert!(result.applied.iter().any(|a| a.contains("Cut without re-encoding")));
     }
 }

@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to (re)build and publish, e.g. v1.0.1"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build & publish (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (release)
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = '${{ github.event.inputs.tag }}'
+          if (-not $tag) { $tag = '${{ github.ref_name }}' }
+          $version = $tag -replace '^v', ''
+          $name = "rust-encoder-$version-windows-x86_64"
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item target/release/rust-encoder.exe "dist/$name.exe"
+          Compress-Archive -Path "dist/$name.exe" -DestinationPath "$name.zip"
+          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -Encoding ascii -NoNewline "$name.zip.sha256"
+          "PACKAGED=$name.zip" | Out-File -Encoding ascii -Append $env:GITHUB_ENV
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: |
+            ${{ env.PACKAGED }}
+            ${{ env.PACKAGED }}.sha256
+          body_path: RELEASE_NOTES.md
+          draft: false
+          prerelease: false

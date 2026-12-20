@@ -1,4 +1,5 @@
 mod app;
+mod shutter_theme;
 
 fn main() -> eframe::Result {
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
@@ -8,7 +9,13 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Rust Encoder")
-            .with_inner_size([1040.0, 780.0])
+            // Shutter's window is undecorated: the app draws its own title
+            // bar with window controls (header_ui / shutter_theme), so the
+            // native OS title bar must not show.
+            .with_decorations(false)
+            // Open wide enough for the three-pane workspace layout (the
+            // narrow single-column layout only kicks in under 1250 px).
+            .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([740.0, 550.0]),
         ..Default::default()
     };

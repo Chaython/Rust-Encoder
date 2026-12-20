@@ -21,6 +21,11 @@ pub struct MediaTrack {
     pub language: Option<String>,
     pub title: Option<String>,
     pub channels: Option<u32>,
+    // Video-stream color tags reported by FFprobe (e.g. bt2020/smpte2084).
+    pub color_primaries: Option<String>,
+    pub color_transfer: Option<String>,
+    pub color_matrix: Option<String>,
+    pub width: Option<u32>,
 }
 
 impl MediaTrack {
@@ -55,6 +60,8 @@ struct ProbeStream {
     codec_type: Option<String>, codec_name: Option<String>,
     width: Option<u32>, height: Option<u32>, channels: Option<u32>, duration: Option<String>,
     avg_frame_rate: Option<String>,
+    color_primaries: Option<String>, color_transfer: Option<String>,
+    color_space: Option<String>,
     tags: Option<ProbeTags>,
 }
 
@@ -93,6 +100,10 @@ fn parse_probe(data: &[u8]) -> Result<MediaInfo, String> {
             language: stream.tags.as_ref().and_then(|t| t.language.clone()),
             title: stream.tags.as_ref().and_then(|t| t.title.clone()),
             channels: stream.channels,
+            color_primaries: stream.color_primaries.clone(),
+            color_transfer: stream.color_transfer.clone(),
+            color_matrix: stream.color_space.clone(),
+            width: stream.width,
         };
         match stream.codec_type.as_deref() {
             Some("video") => info.video_tracks.push(track),
@@ -146,13 +157,16 @@ pub fn thumbnail_file_at(ffmpeg: &Path, path: &Path, seek_seconds: f64) -> Resul
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-ss"])
         .arg(format!("{seek_seconds:.3}"))
         .arg("-i").arg(path)
-        .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=640:-2", "-f", "image2pipe", "-vcodec", "png", "pipe:1"])
+        // BMP instead of PNG: the image2pipe BMP encoder ships in every FFmpeg
+        // build (the auto-downloaded minimal builds lack PNG), and it is
+        // lossless, so preview frames stay pixel-exact.
+        .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=640:-2", "-f", "image2pipe", "-vcodec", "bmp", "pipe:1"])
         .output()
         .map_err(|e| format!("Could not start preview generator: {e}"))?;
     if !output.status.success() {
         return Err(format!("Preview unavailable: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
-    let img = image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Png)
+    let img = image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Bmp)
         .map_err(|e| format!("Could not decode preview: {e}"))?.to_rgba8();
     let (width, height) = img.dimensions();
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
@@ -161,32 +175,109 @@ pub fn thumbnail_file_at(ffmpeg: &Path, path: &Path, seek_seconds: f64) -> Resul
     Ok(Thumbnail { width: width as usize, height: height as usize, rgba: img.into_raw() })
 }
 
-/// Render a compact all-audio waveform in the FFmpeg worker, never on the UI thread.
-/// FFmpeg's showwavespic emits one bounded 900x120 PNG rather than raw PCM.
-pub fn waveform_file(ffmpeg: &Path, path: &Path) -> Result<Thumbnail, String> {
+/// Lane colors that stay distinguishable on the dark and light themes.
+pub const WAVEFORM_PALETTE: &[&str] = &[
+    "0x54b5e5", "0xe59b3b", "0x54b577", "0x9b54e5",
+    "0xe55454", "0x54e5c8", "0xe5d054", "0xe554a1",
+];
+const WAVEFORM_MAX_LANES: usize = 8;
+const WAVEFORM_WIDTH: u32 = 900;
+const WAVEFORM_TOTAL_HEIGHT: u32 = 120;
+
+/// Render one waveform lane per audio stream, stacked into one bounded
+/// 900px-wide BMP in the FFmpeg worker, never on the UI thread. Each lane
+/// uses its own palette color so tracks stay readable side by side; more
+/// than eight tracks are truncated to the first eight.
+pub fn waveform_file(ffmpeg: &Path, path: &Path, tracks: usize) -> Result<Thumbnail, String> {
     if !path.is_file() { return Err("Input file not found".into()); }
+    if tracks == 0 { return Err("No audio streams to draw".into()); }
+    let lanes = tracks.min(WAVEFORM_MAX_LANES);
+    let lane_height = (WAVEFORM_TOTAL_HEIGHT / lanes as u32).max(10);
+    let mut filter = String::new();
+    for lane in 0..lanes {
+        filter.push_str(&format!(
+            "[0:a:{lane}]showwavespic=s={WAVEFORM_WIDTH}x{lane_height}:colors={}[w{lane}];",
+            WAVEFORM_PALETTE[lane % WAVEFORM_PALETTE.len()]));
+    }
+    if lanes == 1 {
+        // vstack needs at least two inputs and no labels; a single lane
+        // goes straight through like the original all-audio render.
+        filter = format!("[0:a:0]showwavespic=s={WAVEFORM_WIDTH}x{lane_height}:colors={}",
+            WAVEFORM_PALETTE[0]);
+    } else {
+        for lane in 0..lanes { filter.push_str(&format!("[w{lane}]")); }
+        filter.push_str(&format!("vstack=inputs={lanes}"));
+    }
     let output = Command::new(ffmpeg)
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)
-        .args(["-filter_complex", "[0:a:0]showwavespic=s=900x120:colors=0x54b5e5",
-            "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"])
+        .args(["-filter_complex", &filter,
+            "-frames:v", "1", "-f", "image2pipe", "-vcodec", "bmp", "pipe:1"])
         .output()
         .map_err(|e| format!("Could not start waveform generator: {e}"))?;
     if !output.status.success() {
         return Err(format!("Waveform unavailable: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
-    let img = image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Png)
+    let img = image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Bmp)
         .map_err(|e| format!("Cannot decode waveform: {e}"))?.to_rgba8();
     let (width, height) = img.dimensions();
-    if width != 900 || height != 120 { return Err("Unexpected waveform dimensions".into()); }
+    let expected_height = lane_height * lanes as u32;
+    if width != WAVEFORM_WIDTH || height != expected_height {
+        return Err(format!("Unexpected waveform dimensions {width}x{height}"));
+    }
     Ok(Thumbnail { width: width as usize, height: height as usize, rgba: img.into_raw() })
 }
 
-pub fn waveform_async(id: u64, ffmpeg: PathBuf, path: PathBuf,
+pub fn waveform_async(id: u64, ffmpeg: PathBuf, path: PathBuf, tracks: usize,
     sender: crossbeam_channel::Sender<crate::encode::Event>) {
     std::thread::spawn(move || {
-        let result = waveform_file(&ffmpeg, &path);
+        let result = waveform_file(&ffmpeg, &path, tracks);
         let _ = sender.send(crate::encode::Event::WaveformReady { id, result });
+    });
+}
+
+/// Measure the A/V start drift: how far the first audio packet leads or
+/// lags the first video frame, in seconds. `Ok(None)` means the file has
+/// no audio or no video stream, so sync is not measurable.
+pub fn av_start_drift(ffprobe: &Path, path: &Path) -> Result<Option<f64>, String> {
+    if !path.is_file() { return Err("Input file not found".into()); }
+    let output = Command::new(ffprobe)
+        .args(["-v", "error", "-show_entries",
+            "stream=index,codec_type,start_time", "-of", "json"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("Could not start FFprobe: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("Sync check unavailable: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Cannot parse sync check output: {e}"))?;
+    let mut video_start: Option<f64> = None;
+    let mut audio_start: Option<f64> = None;
+    let Some(streams) = parsed["streams"].as_array() else {
+        return Err("Sync check returned no streams".into());
+    };
+    for stream in streams {
+        let start = stream["start_time"].as_str()
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        match stream["codec_type"].as_str() {
+            Some("video") if video_start.is_none() => video_start = Some(start),
+            Some("audio") if audio_start.is_none() => audio_start = Some(start),
+            _ => {}
+        }
+    }
+    Ok(match (video_start, audio_start) {
+        (Some(video), Some(audio)) => Some(audio - video),
+        _ => None,
+    })
+}
+
+pub fn drift_async(id: u64, ffprobe: PathBuf, path: PathBuf,
+    sender: crossbeam_channel::Sender<crate::encode::Event>) {
+    std::thread::spawn(move || {
+        let result = av_start_drift(&ffprobe, &path);
+        let _ = sender.send(crate::encode::Event::DriftReady { id, result });
     });
 }
 
