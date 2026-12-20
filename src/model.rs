@@ -5,16 +5,47 @@ use std::path::{Path, PathBuf};
 pub enum Preset {
     H264,
     H265,
+    H266,
     Av1,
+    Vp8,
     Vp9,
     ProRes,
+    Dnxhd,
     Dnxhr,
+    CineForm,
+    Hap,
+    QtAnimation,
+    Uncompressed,
+    Mpeg1,
+    Mpeg2,
+    Mjpeg,
+    Theora,
+    Wmv,
+    Xvid,
+    Dv,
+    Ffv1,
+    AvcIntra,
+    XdcamHd422,
+    XdcamHd35,
+    Bluray,
+    Dvd,
+    Xavc,
+    XavcLongGop,
+    Rewrap,
+    Conform,
+    ReplaceAudio,
     RemuxMkv,
     Wav,
+    Aiff,
     Flac,
+    Alac,
     Mp3,
     Aac,
+    Ac3,
     Opus,
+    Vorbis,
+    Eac3,
+    TrueHd,
     RemuxMp4,
     VideoOnly,
     PngStill,
@@ -34,22 +65,127 @@ pub enum Preset {
     TiffSequence,
 }
 
+/// Audio encoder chosen for video/rewrap outputs, or the codec used by the
+/// dedicated Shutter audio functions. `Auto` keeps the preset-specific
+/// default (AAC for most video codecs, Opus for VP9/VP8, PCM for ProRes/DNx).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioCodec {
+    #[default]
+    Auto,
+    Copy,
+    None,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+    Pcm32Float,
+    Flac,
+    Aac,
+    Mp3,
+    Ac3,
+    Opus,
+    Vorbis,
+    Eac3,
+    TrueHd,
+    Wma,
+    Mp2,
+}
+
+impl AudioCodec {
+    pub const ALL: [Self; 17] = [
+        Self::Auto, Self::Copy, Self::None,
+        Self::Pcm16, Self::Pcm24, Self::Pcm32, Self::Pcm32Float,
+        Self::Flac, Self::Aac, Self::Mp3, Self::Ac3, Self::Opus,
+        Self::Vorbis, Self::Eac3, Self::TrueHd, Self::Wma, Self::Mp2,
+    ];
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (codec default)",
+            Self::Copy => "Copy source audio",
+            Self::None => "No audio",
+            Self::Pcm16 => "PCM 16-bit",
+            Self::Pcm24 => "PCM 24-bit",
+            Self::Pcm32 => "PCM 32-bit",
+            Self::Pcm32Float => "PCM 32-bit float",
+            Self::Flac => "FLAC",
+            Self::Aac => "AAC",
+            Self::Mp3 => "MP3",
+            Self::Ac3 => "AC3",
+            Self::Opus => "Opus",
+            Self::Vorbis => "Vorbis",
+            Self::Eac3 => "Dolby Digital Plus (EAC3)",
+            Self::TrueHd => "Dolby TrueHD",
+            Self::Wma => "WMA",
+            Self::Mp2 => "MP2",
+        }
+    }
+    /// FFmpeg encoder name for the explicit audio codecs. `None` covers the
+    /// non-encoder variants: `Auto` keeps the preset-specific default, while
+    /// `Copy`/`None` change muxing instead of selecting an encoder.
+    /// Every mapping below was verified against the bundled FFmpeg build.
+    pub const fn ffmpeg_encoder(self) -> Option<&'static str> {
+        match self {
+            Self::Pcm16 => Some("pcm_s16le"),
+            Self::Pcm24 => Some("pcm_s24le"),
+            Self::Pcm32 => Some("pcm_s32le"),
+            Self::Pcm32Float => Some("pcm_f32le"),
+            Self::Flac => Some("flac"),
+            Self::Aac => Some("aac"),
+            Self::Mp3 => Some("libmp3lame"),
+            Self::Ac3 => Some("ac3"),
+            Self::Opus => Some("libopus"),
+            Self::Vorbis => Some("libvorbis"),
+            Self::Eac3 => Some("eac3"),
+            Self::TrueHd => Some("truehd"),
+            Self::Wma => Some("wmav2"),
+            Self::Mp2 => Some("mp2"),
+            Self::Auto | Self::Copy | Self::None => None,
+        }
+    }
+    /// Lossy encoders need an explicit target bitrate (`-b:a`).
+    pub const fn is_lossy(self) -> bool {
+        matches!(self, Self::Aac | Self::Mp3 | Self::Ac3 | Self::Opus
+            | Self::Vorbis | Self::Eac3 | Self::Wma | Self::Mp2)
+    }
+}
+
 impl Preset {
-    pub const ALL: [Preset; 29] = [
-        Self::H264, Self::H265, Self::Av1, Self::Vp9, Self::ProRes,
-        Self::Dnxhr, Self::RemuxMkv, Self::RemuxMp4, Self::VideoOnly,
-        Self::Wav, Self::Flac, Self::Mp3, Self::Aac, Self::Opus,
+    pub const ALL: [Preset; 60] = [
+        Self::H264, Self::H265, Self::H266, Self::Av1, Self::Vp8, Self::Vp9,
+        Self::ProRes, Self::Dnxhd, Self::Dnxhr, Self::CineForm, Self::Hap,
+        Self::QtAnimation, Self::Uncompressed, Self::Mpeg1, Self::Mpeg2,
+        Self::Mjpeg, Self::Theora, Self::Wmv, Self::Xvid, Self::Dv, Self::Ffv1,
+        Self::AvcIntra, Self::XdcamHd422, Self::XdcamHd35, Self::Bluray,
+        Self::Dvd, Self::Xavc, Self::XavcLongGop,
+        Self::Rewrap, Self::Conform, Self::ReplaceAudio,
+        Self::RemuxMkv, Self::RemuxMp4, Self::RemuxMov, Self::VideoOnly,
+        Self::Wav, Self::Aiff, Self::Flac, Self::Alac, Self::Mp3, Self::Aac,
+        Self::Ac3, Self::Opus, Self::Vorbis, Self::Eac3, Self::TrueHd,
         Self::PngStill, Self::JpegStill, Self::ExtractSrt, Self::ExtractAss,
         Self::FrameMd5, Self::BlackDetect, Self::FreezeDetect,
         Self::SilenceDetect, Self::LoudnessReport, Self::SplitAudio,
-        Self::ExtractAttachments, Self::RemuxMov,
-        Self::PngSequence, Self::JpegSequence, Self::TiffSequence,
+        Self::ExtractAttachments, Self::PngSequence, Self::JpegSequence,
+        Self::TiffSequence,
     ];
     pub const fn label(self) -> &'static str {
         match self {
             Self::H264 => "H.264 / MP4", Self::H265 => "H.265 / MP4",
-            Self::Av1 => "AV1 / MKV", Self::Vp9 => "VP9 / WebM",
-            Self::ProRes => "ProRes / MOV", Self::Dnxhr => "DNxHR / MOV",
+            Self::H266 => "H.266 / MP4", Self::Av1 => "AV1 / MKV",
+            Self::Vp8 => "VP8 / WebM", Self::Vp9 => "VP9 / WebM",
+            Self::ProRes => "Apple ProRes / MOV", Self::Dnxhd => "DNxHD / MOV",
+            Self::Dnxhr => "DNxHR / MOV", Self::CineForm => "GoPro CineForm / MOV",
+            Self::Hap => "HAP / MOV", Self::QtAnimation => "QT Animation / MOV",
+            Self::Uncompressed => "Uncompressed / MOV", Self::Mpeg1 => "MPEG-1 / MPG",
+            Self::Mpeg2 => "MPEG-2 / MPG", Self::Mjpeg => "MJPEG / MOV",
+            Self::Theora => "Theora / OGV", Self::Wmv => "WMV / WMV",
+            Self::Xvid => "Xvid / AVI", Self::Dv => "DV / MOV",
+            Self::Ffv1 => "FFV1 / MKV", Self::AvcIntra => "AVC-Intra 100 / MXF",
+            Self::XdcamHd422 => "XDCAM HD422 / MXF",
+            Self::XdcamHd35 => "XDCAM HD 35 / MXF", Self::Bluray => "Blu-ray / MKV",
+            Self::Dvd => "DVD / MPG", Self::Xavc => "XAVC / MXF",
+            Self::XavcLongGop => "XAVC Long GOP / MXF",
+            Self::Rewrap => "Rewrap / change container (stream copy)",
+            Self::Conform => "Conform speed / FPS (stream copy)",
+            Self::ReplaceAudio => "Replace audio / stream copy video",
             Self::RemuxMkv => "Rewrap / MKV (stream copy)",
             Self::RemuxMp4 => "Rewrap / MP4 (stream copy)",
             Self::RemuxMov => "Rewrap / MOV (A/V copy)",
@@ -68,39 +204,80 @@ impl Preset {
             Self::LoudnessReport => "Measure EBU R128 loudness / TXT",
             Self::SplitAudio => "Split audio / per-channel WAV",
             Self::ExtractAttachments => "Extract attachments / folder",
-            Self::Wav => "Audio / WAV", Self::Flac => "Audio / FLAC",
+            Self::Wav => "Audio / WAV", Self::Aiff => "Audio / AIFF",
+            Self::Flac => "Audio / FLAC", Self::Alac => "Audio / ALAC (M4A)",
             Self::Mp3 => "Audio / MP3", Self::Aac => "Audio / AAC (M4A)",
-            Self::Opus => "Audio / Opus",
+            Self::Ac3 => "Audio / AC3", Self::Opus => "Audio / Opus",
+            Self::Vorbis => "Audio / Vorbis (OGA)",
+            Self::Eac3 => "Audio / Dolby Digital Plus (EAC3)",
+            Self::TrueHd => "Audio / Dolby TrueHD (THD)",
         }
     }
     pub const fn extension(self) -> &'static str {
         match self {
-            Self::H264 | Self::H265 => "mp4", Self::Av1 | Self::RemuxMkv => "mkv",
-            Self::Vp9 => "webm", Self::ProRes | Self::Dnxhr => "mov",
+            Self::H264 | Self::H265 | Self::H266 => "mp4",
+            Self::Av1 | Self::Ffv1 | Self::Bluray | Self::RemuxMkv => "mkv",
+            Self::Vp8 | Self::Vp9 => "webm",
+            Self::ProRes | Self::Dnxhd | Self::Dnxhr | Self::CineForm | Self::Hap
+                | Self::QtAnimation | Self::Uncompressed | Self::Mjpeg | Self::Dv => "mov",
+            Self::Mpeg1 | Self::Mpeg2 | Self::Dvd => "mpg",
+            Self::Theora => "ogv", Self::Wmv => "wmv", Self::Xvid => "avi",
+            Self::AvcIntra | Self::XdcamHd422 | Self::XdcamHd35
+                | Self::Xavc | Self::XavcLongGop => "mxf",
+            // Dynamic-extension presets fall back to MKV; output_path keeps
+            // the source container when no explicit container is selected.
+            Self::Rewrap | Self::Conform | Self::ReplaceAudio => "mkv",
             Self::RemuxMp4 => "mp4", Self::RemuxMov => "mov", Self::VideoOnly => "mkv",
             Self::PngStill => "png", Self::JpegStill => "jpg",
             Self::PngSequence => "png", Self::JpegSequence => "jpg",
             Self::TiffSequence => "tif",
             Self::ExtractSrt => "srt", Self::ExtractAss => "ass", Self::FrameMd5 => "md5",
             Self::BlackDetect | Self::FreezeDetect | Self::SilenceDetect | Self::LoudnessReport => "txt",
-            Self::Wav | Self::SplitAudio => "wav", Self::Flac => "flac", Self::Mp3 => "mp3", Self::Aac => "m4a", Self::Opus => "opus",
+            Self::Wav | Self::SplitAudio => "wav", Self::Aiff => "aif", Self::Flac => "flac",
+            Self::Alac | Self::Aac => "m4a", Self::Mp3 => "mp3",
+            Self::Ac3 => "ac3", Self::Opus => "opus", Self::Vorbis => "oga",
+            Self::Eac3 => "eac3", Self::TrueHd => "thd",
             // The attachment extractor writes loose files into a folder, not
             // a single named output; this only satisfies naming invariants.
             Self::ExtractAttachments => "attachments",
         }
     }
     pub const fn video(self) -> bool {
-        matches!(self, Self::H264 | Self::H265 | Self::Av1 | Self::Vp9
-            | Self::ProRes | Self::Dnxhr
+        matches!(self, Self::H264 | Self::H265 | Self::H266 | Self::Av1 | Self::Vp8
+            | Self::Vp9 | Self::ProRes | Self::Dnxhd | Self::Dnxhr | Self::CineForm
+            | Self::Hap | Self::QtAnimation | Self::Uncompressed | Self::Mpeg1
+            | Self::Mpeg2 | Self::Mjpeg | Self::Theora | Self::Wmv | Self::Xvid
+            | Self::Dv | Self::Ffv1 | Self::AvcIntra | Self::XdcamHd422
+            | Self::XdcamHd35 | Self::Bluray | Self::Dvd | Self::Xavc | Self::XavcLongGop
             // Image sequences ride the video pipeline so the whole filter
             // chain (crop, scale, frame rate, watermark) applies to frames.
             | Self::PngSequence | Self::JpegSequence | Self::TiffSequence)
+    }
+    /// Functions that are video codecs with encoder rate control controls
+    /// (target bitrate / CQ / CRF). Fixed-format professional codecs are
+    /// intentionally excluded.
+    pub const fn is_rate_controlled_video(self) -> bool {
+        matches!(self, Self::H264 | Self::H265 | Self::H266 | Self::Av1
+            | Self::Vp8 | Self::Vp9 | Self::Mpeg1 | Self::Mpeg2 | Self::Mjpeg
+            | Self::Theora | Self::Wmv | Self::Xvid)
     }
     pub const fn report(self) -> bool {
         matches!(self, Self::BlackDetect | Self::FreezeDetect | Self::SilenceDetect | Self::LoudnessReport)
     }
     pub const fn audio_only(self) -> bool {
-        matches!(self, Self::Wav | Self::Flac | Self::Mp3 | Self::Aac | Self::Opus | Self::SplitAudio)
+        matches!(self, Self::Wav | Self::Aiff | Self::Flac | Self::Alac | Self::Mp3
+            | Self::Aac | Self::Ac3 | Self::Opus | Self::Vorbis | Self::Eac3
+            | Self::TrueHd | Self::SplitAudio)
+    }
+    /// Stream-copy container rewraps and simple wrapper functions.
+    pub const fn stream_copy(self) -> bool {
+        matches!(self, Self::RemuxMkv | Self::RemuxMp4 | Self::RemuxMov
+            | Self::VideoOnly | Self::Rewrap | Self::Conform | Self::ReplaceAudio)
+    }
+    /// Whether the output container can be overridden by the user.
+    pub const fn allows_container_override(self) -> bool {
+        self.video() || matches!(self, Self::Rewrap | Self::Conform | Self::ReplaceAudio
+            | Self::RemuxMkv | Self::RemuxMp4 | Self::RemuxMov | Self::VideoOnly)
     }
 }
 
@@ -404,6 +581,11 @@ pub struct EncodeOptions {
     pub faststart: bool,
     pub target_width: u32,
     pub audio_bitrate_kbps: u16,
+    /// Per-function audio encoder override for video/rewrap outputs.
+    /// `Auto` keeps the preset's container-safe default; the options UI does
+    /// not expose it yet, so queued jobs currently always carry `Auto`.
+    #[serde(default)]
+    pub audio_codec: AudioCodec,
     pub start_seconds: f64,
     pub end_seconds: f64,
     pub normalize_audio: bool,
@@ -517,6 +699,7 @@ impl Settings {
             keyframe_interval: self.keyframe_interval, faststart: self.faststart,
             target_width: self.target_width,
             audio_bitrate_kbps: self.audio_bitrate_kbps,
+            audio_codec: AudioCodec::Auto,
             start_seconds: self.start_seconds, end_seconds: self.end_seconds,
             normalize_audio: self.normalize_audio,
             normalization_target_lufs: self.normalization_target_lufs,

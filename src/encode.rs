@@ -1,4 +1,4 @@
-use crate::{media::MediaInfo, model::{ColorSignal, EncodeOptions, HardwareEncoder, Preset}};
+use crate::{media::MediaInfo, model::{AudioCodec, ColorSignal, EncodeOptions, HardwareEncoder, Preset}};
 use crossbeam_channel::Sender;
 use std::{
     collections::VecDeque, ffi::OsString, fs::{self, File, OpenOptions}, io::{BufRead, BufReader, Write},
@@ -55,6 +55,12 @@ pub fn validate_options(options: &EncodeOptions) -> Result<(), String> {
         && (options.use_video_bitrate || options.max_video_bitrate_kbps > 0)
     {
         return Err("ProRes/DNxHR use fixed professional profiles, not target or peak bitrate controls".into());
+    }
+    // DNxHD has no quality/CRF control: its encoder only accepts the discrete
+    // bitrate profiles defined for the source resolution, so a target bitrate
+    // is mandatory. FFmpeg lists the rates valid for the resolution on mismatch.
+    if options.preset == Preset::Dnxhd && !options.use_video_bitrate {
+        return Err("DNxHD encodes at fixed discrete bitrate profiles; switch on target bitrate and pick a DNxHD rate (FFmpeg lists the rates valid for your resolution when they mismatch)".into());
     }
     if matches!(options.preset, Preset::H264 | Preset::H265)
         && options.hardware_encoder == HardwareEncoder::VideoToolbox
@@ -161,7 +167,7 @@ pub fn validate_options(options: &EncodeOptions) -> Result<(), String> {
     }
     // Replace the source audio of a video export with an external file.
     if options.audio_replacement.is_some() {
-        if !options.preset.video() {
+        if !options.preset.video() && options.preset != Preset::ReplaceAudio {
             return Err("Audio replacement applies to video encoding functions; encode the audio file directly instead".into());
         }
         if options.audio_mix_secondary_stream >= 0 {
@@ -170,6 +176,10 @@ pub fn validate_options(options: &EncodeOptions) -> Result<(), String> {
         if options.audio_stream == -2 {
             return Err("Select an audio track of the replacement file instead of disabling audio".into());
         }
+    }
+    // The dedicated replace-audio function exists only to swap that track.
+    if options.preset == Preset::ReplaceAudio && options.audio_replacement.is_none() {
+        return Err("The replace-audio function needs a replacement audio file".into());
     }
     // Subtitle rendering (burn-in) needs a video re-encode and a source track.
     if options.subtitle_burn_in {
@@ -340,6 +350,22 @@ pub fn validate_options(options: &EncodeOptions) -> Result<(), String> {
             return Err("Image sequences are 8-bit RGB exports; clear the bit depth".into());
         }
     }
+    // Embedded subtitle muxing only works in containers whose muxer supports
+    // subtitle tracks. The MXF broadcast wrappers, AVI, ASF/WMV, MPEG program
+    // streams and Ogg reject them (verified against the bundled FFmpeg); fail
+    // with an actionable message instead of an obscure muxer error.
+    if options.preset.video() && !options.subtitle_burn_in
+        && (options.subtitle_stream >= 0 || options.external_subtitle.is_some())
+        && !matches!(options.preset,
+            Preset::H264 | Preset::H265 | Preset::H266 | Preset::Av1 | Preset::Vp8 | Preset::Vp9
+            | Preset::ProRes | Preset::Dnxhd | Preset::Dnxhr | Preset::CineForm | Preset::Hap
+            | Preset::QtAnimation | Preset::Uncompressed | Preset::Mjpeg | Preset::Dv
+            | Preset::Ffv1 | Preset::Bluray)
+    {
+        return Err(format!(
+            "The {} output cannot contain a subtitle stream; burn subtitles into the video or choose an MKV/MP4/MOV/WebM function",
+            options.preset.extension()));
+    }
     // Detection thresholds (analysis functions).
     if !(options.preset.report() || options.preset == Preset::FrameMd5) {
         if options.detection_threshold_db != 0.0 || options.detection_min_duration != 0.0
@@ -474,11 +500,17 @@ pub fn validate_options(options: &EncodeOptions) -> Result<(), String> {
         || options.audio_highpass_hz != 0 || options.audio_lowpass_hz != 0
         || options.audio_equalizer_db != 0.0
         || options.audio_eq_bands_db.iter().any(|gain| *gain != 0.0);
-    if audio_processing && !(options.preset.video() || options.preset.audio_only()) {
+    if audio_processing && !(options.preset.video() || options.preset.audio_only()
+        || options.preset == Preset::ReplaceAudio) {
         return Err("Audio processing requires an encoding preset, not stream copy or analysis".into());
     }
     if audio_processing && options.audio_stream == -2 {
         return Err("Audio processing requires an enabled audio stream".into());
+    }
+    // The Copy/None audio options bypass the encoder, so every audio filter
+    // would be silently dropped; refuse the contradictory combination early.
+    if audio_processing && matches!(options.audio_codec, AudioCodec::Copy | AudioCodec::None) {
+        return Err("Audio processing requires an encoded audio track; the Copy and None audio options discard filters".into());
     }
     // Integer cross-multiplication avoids floating-point rounding and the
     // Rust parsing ambiguity around `as f64 < ...` in this comparison.
@@ -937,6 +969,27 @@ pub fn ffmpeg_command_string(input: &Path, o: &EncodeOptions) -> Result<String, 
     Ok(line)
 }
 
+/// (FFmpeg encoder, needs a target bitrate) for a video preset's audio track.
+/// An explicit `AudioCodec` wins; `Auto` keeps the container-safe default
+/// verified against the bundled FFmpeg: WebM refuses AAC, the MXF broadcast
+/// wrappers refuse everything but PCM, MPEG program streams refuse AAC, ASF
+/// prefers WMA and Ogg prefers Vorbis.
+fn video_audio_selection(preset: Preset, codec: AudioCodec) -> (&'static str, bool) {
+    if let Some(encoder) = codec.ffmpeg_encoder() {
+        return (encoder, codec.is_lossy());
+    }
+    match preset {
+        Preset::Vp8 | Preset::Vp9 => ("libopus", true),
+        Preset::ProRes | Preset::Dnxhr | Preset::Dnxhd | Preset::AvcIntra
+            | Preset::XdcamHd422 | Preset::XdcamHd35 | Preset::Xavc | Preset::XavcLongGop
+            => ("pcm_s16le", false),
+        Preset::Mpeg1 | Preset::Mpeg2 | Preset::Dvd => ("mp2", true),
+        Preset::Wmv => ("wmav2", true),
+        Preset::Theora => ("libvorbis", true),
+        _ => ("aac", true),
+    }
+}
+
 pub fn build_args(input: &Path, temp_output: &Path, o: &EncodeOptions) -> Result<Vec<OsString>, String> {
     build_args_with_loudness(input, temp_output, o, None)
 }
@@ -1100,6 +1153,69 @@ pub fn build_args_with_loudness(
             arg!("-map"); arg!(&format!("0:v:{}", o.video_stream));
             for a in ["-c:v", "copy", "-an", "-sn", "-dn"] { arg!(a); }
         }
+        Preset::Rewrap => {
+            // Shutter's Rewrap: change container, copy every stream. An
+            // explicit audio codec override re-encodes only the audio track.
+            arg!("-map"); arg!("0");
+            match o.audio_codec {
+                AudioCodec::Copy | AudioCodec::Auto => {
+                    for a in ["-c", "copy", "-map_metadata", "0", "-map_chapters", "0"] { arg!(a); }
+                },
+                AudioCodec::None => {
+                    for a in ["-c", "copy", "-map_metadata", "0", "-map_chapters", "0", "-an"] { arg!(a); }
+                },
+                codec => {
+                    let encoder = codec.ffmpeg_encoder().unwrap_or("aac");
+                    arg!("-c:v"); arg!("copy");
+                    arg!("-c:s"); arg!("copy");
+                    arg!("-c:a"); arg!(encoder);
+                    if encoder == "truehd" { arg!("-strict"); arg!("-2"); }
+                    if codec.is_lossy() { arg!("-b:a"); arg!(&format!("{}k", o.audio_bitrate_kbps)); }
+                    for a in ["-map_metadata", "0", "-map_chapters", "0"] { arg!(a); }
+                },
+            }
+        }
+        Preset::Conform => {
+            // Shutter conforms FPS by scaling the input timestamps (-itsscale)
+            // and time-stretching the audio. The scale factor needs the source
+            // frame rate, which EncodeOptions does not carry, so an explicit
+            // target rate is refused instead of exporting the wrong speed;
+            // without one this is a lossless container pass-through.
+            if o.frame_rate != 0 || o.frame_rate_numerator != 0 {
+                return Err("Conform needs the source frame rate to compute the timestamp scale, which this build does not probe; leave the frame rate on the source value".into());
+            }
+            for a in ["-map", "0", "-c", "copy", "-map_metadata", "0", "-map_chapters", "0"] { arg!(a); }
+        }
+        Preset::ReplaceAudio => {
+            // Shutter's Replace audio: the video stream is copied untouched and
+            // the replacement file's audio is re-encoded into the output.
+            arg!("-map"); arg!(&format!("0:v:{}", o.video_stream));
+            match o.audio_codec {
+                AudioCodec::None => { arg!("-an"); },
+                AudioCodec::Copy => {
+                    arg!("-map"); arg!(&format!("1:a:{}", o.audio_stream.max(0)));
+                    arg!("-c:a"); arg!("copy");
+                },
+                codec => {
+                    arg!("-map"); arg!(&format!("1:a:{}", o.audio_stream.max(0)));
+                    let (encoder, lossy) = match codec.ffmpeg_encoder() {
+                        Some(encoder) => (encoder, codec.is_lossy()),
+                        None => ("aac", true),
+                    };
+                    arg!("-c:a"); arg!(encoder);
+                    if encoder == "truehd" { arg!("-strict"); arg!("-2"); }
+                    if lossy { arg!("-b:a"); arg!(&format!("{}k", o.audio_bitrate_kbps)); }
+                    if o.audio_mix_secondary_stream < 0 && o.cut_ranges.is_empty() {
+                        let filters = audio_filters(o, measurement)?;
+                        if !filters.is_empty() { arg!("-af"); arg!(&filters.join(",")); }
+                    }
+                },
+            }
+            arg!("-map"); arg!("0:s?");
+            arg!("-c:v"); arg!("copy");
+            arg!("-c:s"); arg!("copy");
+            for a in ["-map_metadata", "0", "-map_chapters", "0"] { arg!(a); }
+        }
         Preset::ExtractSrt | Preset::ExtractAss => {
             let stream = o.subtitle_stream.max(0);
             arg!("-map"); arg!(&format!("0:s:{stream}"));
@@ -1134,13 +1250,20 @@ pub fn build_args_with_loudness(
             for a in ["-vn", "-sn", "-dn"] { arg!(a); }
             match preset {
                 Preset::Wav | Preset::SplitAudio => { arg!("-c:a"); arg!("pcm_s24le"); }
+                Preset::Aiff => { arg!("-c:a"); arg!("pcm_s24be"); }
                 Preset::Flac => { arg!("-c:a"); arg!("flac"); }
+                Preset::Alac => { arg!("-c:a"); arg!("alac"); }
                 Preset::Mp3 => { arg!("-c:a"); arg!("libmp3lame"); }
                 Preset::Aac => { arg!("-c:a"); arg!("aac"); }
+                Preset::Ac3 => { arg!("-c:a"); arg!("ac3"); }
                 Preset::Opus => { arg!("-c:a"); arg!("libopus"); }
+                Preset::Vorbis => { arg!("-c:a"); arg!("libvorbis"); }
+                Preset::Eac3 => { arg!("-c:a"); arg!("eac3"); }
+                Preset::TrueHd => { arg!("-c:a"); arg!("truehd"); arg!("-strict"); arg!("-2"); }
                 _ => unreachable!(),
             }
-            if matches!(preset, Preset::Mp3 | Preset::Aac | Preset::Opus) {
+            if matches!(preset, Preset::Mp3 | Preset::Aac | Preset::Ac3 | Preset::Opus
+                | Preset::Vorbis | Preset::Eac3) {
                 arg!("-b:a"); arg!(&format!("{}k", o.audio_bitrate_kbps));
             }
             if o.audio_mix_secondary_stream < 0 && o.cut_ranges.is_empty() {
@@ -1184,13 +1307,17 @@ pub fn build_args_with_loudness(
             if let Some(index) = external_subtitle_input {
                 // An external subtitle replaces the embedded choice when muxing.
                 arg!("-map"); arg!(&format!("{index}:s:0"));
-                arg!("-c:s"); arg!(if preset == Preset::Vp9 { "webvtt" }
-                    else if matches!(preset, Preset::H264 | Preset::H265 | Preset::ProRes | Preset::Dnxhr) { "mov_text" }
+                arg!("-c:s"); arg!(if matches!(preset, Preset::Vp8 | Preset::Vp9) { "webvtt" }
+                    else if matches!(preset, Preset::H264 | Preset::H265 | Preset::H266 | Preset::ProRes
+                        | Preset::Dnxhd | Preset::Dnxhr | Preset::CineForm | Preset::Hap
+                        | Preset::QtAnimation | Preset::Uncompressed | Preset::Mjpeg | Preset::Dv) { "mov_text" }
                     else { "srt" });
             } else if o.subtitle_stream >= 0 && !subtitle_muted {
                 arg!("-map"); arg!(&format!("0:s:{}", o.subtitle_stream));
-                arg!("-c:s"); arg!(if preset == Preset::Vp9 { "webvtt" }
-                    else if matches!(preset, Preset::H264 | Preset::H265 | Preset::ProRes | Preset::Dnxhr) { "mov_text" }
+                arg!("-c:s"); arg!(if matches!(preset, Preset::Vp8 | Preset::Vp9) { "webvtt" }
+                    else if matches!(preset, Preset::H264 | Preset::H265 | Preset::H266 | Preset::ProRes
+                        | Preset::Dnxhd | Preset::Dnxhr | Preset::CineForm | Preset::Hap
+                        | Preset::QtAnimation | Preset::Uncompressed | Preset::Mjpeg | Preset::Dv) { "mov_text" }
                     else { "srt" });
             }
             // Tag the muxed subtitle stream (the only one, at s:s:0).
@@ -1278,6 +1405,186 @@ pub fn build_args_with_loudness(
                         arg!("-b:v"); arg!("0"); arg!("-crf"); arg!(&o.quality.to_string());
                     }
                 }
+                Preset::H266 => {
+                    // libvvenc (VVC). Shutter forces 10-bit output for VVC;
+                    // the quality slider maps onto VVC's CRF control.
+                    arg!("-c:v"); arg!("libvvenc");
+                    arg!("-pix_fmt"); arg!("yuv420p10le");
+                    if bitrate { arg!("-b:v"); arg!(&format!("{}k", o.video_bitrate_kbps)); }
+                    else { arg!("-crf"); arg!(&o.quality.to_string()); }
+                }
+                Preset::Vp8 => {
+                    arg!("-c:v"); arg!("libvpx");
+                    arg!("-row-mt"); arg!("1");
+                    arg!("-deadline"); arg!("good");
+                    arg!("-cpu-used"); arg!(["4", "2", "1"][o.encoder_speed as usize]);
+                    if bitrate { arg!("-b:v"); arg!(&format!("{}k", o.video_bitrate_kbps)); }
+                    else {
+                        arg!("-b:v"); arg!("0"); arg!("-crf"); arg!(&o.quality.to_string());
+                    }
+                }
+                Preset::Mpeg1 | Preset::Mpeg2 | Preset::Mjpeg | Preset::Theora
+                    | Preset::Wmv | Preset::Xvid => {
+                    let encoder = match preset {
+                        Preset::Mpeg1 => "mpeg1video",
+                        Preset::Mpeg2 => "mpeg2video",
+                        Preset::Mjpeg => "mjpeg",
+                        Preset::Theora => "libtheora",
+                        Preset::Wmv => "wmv2",
+                        _ => "libxvid",
+                    };
+                    arg!("-c:v"); arg!(encoder);
+                    if bitrate { arg!("-b:v"); arg!(&format!("{}k", o.video_bitrate_kbps)); }
+                    else {
+                        // These codecs have no CRF; map the shared 0-51 quality
+                        // slider onto their inverse 1-31 quantizer scale.
+                        let quant = 1 + u32::from(51 - o.quality.min(51)) * 30 / 51;
+                        arg!("-q:v"); arg!(quant.to_string());
+                    }
+                }
+                Preset::Dnxhd => {
+                    // DNxHD is 8-bit 4:2:2 only and its bitrate is a fixed
+                    // profile value (target bitrate validated as mandatory).
+                    arg!("-c:v"); arg!("dnxhd");
+                    arg!("-pix_fmt"); arg!("yuv422p");
+                    arg!("-b:v"); arg!(&format!("{}k", o.video_bitrate_kbps));
+                }
+                Preset::CineForm => {
+                    // GoPro CineForm HD; quality stays at the encoder default.
+                    arg!("-c:v"); arg!("cfhd");
+                    arg!("-pix_fmt"); arg!("yuv422p10");
+                }
+                Preset::Hap => {
+                    arg!("-c:v"); arg!("hap");
+                    arg!("-chunks"); arg!("4");
+                }
+                Preset::QtAnimation => { arg!("-c:v"); arg!("qtrle"); }
+                Preset::Uncompressed => {
+                    // Shutter's default uncompressed YUV layout (8-bit 4:2:2).
+                    arg!("-c:v"); arg!("rawvideo");
+                    arg!("-pix_fmt"); arg!("uyvy422");
+                    arg!("-vtag"); arg!("2vuy");
+                }
+                Preset::Ffv1 => {
+                    // Lossless; Shutter pins FFV1 level 3.
+                    arg!("-c:v"); arg!("ffv1");
+                    arg!("-level"); arg!("3");
+                }
+                Preset::AvcIntra => {
+                    // AVC-Intra Class 100 via FFmpeg's libx264 AVC-Intra mode;
+                    // Shutter's exact professional argument set.
+                    arg!("-shortest");
+                    arg!("-c:v"); arg!("libx264");
+                    arg!("-coder"); arg!("0");
+                    arg!("-g"); arg!("1");
+                    arg!("-b:v"); arg!("100M");
+                    arg!("-tune"); arg!("psnr");
+                    arg!("-preset"); arg!("veryslow");
+                    arg!("-fps_mode"); arg!("cfr");
+                    arg!("-color_range"); arg!("2");
+                    arg!("-avcintra-class"); arg!("100");
+                    arg!("-me_method"); arg!("hex");
+                    arg!("-subq"); arg!("5");
+                    arg!("-cmp"); arg!("chroma");
+                    arg!("-pix_fmt"); arg!("yuv422p10le");
+                }
+                Preset::XdcamHd422 | Preset::XdcamHd35 => {
+                    // XDCAM: MPEG-2 at the fixed 50/35 Mbit/s broadcast rates,
+                    // Shutter's exact argument set (HD422 is 4:2:2, HD 35 4:2:0).
+                    let is_422 = preset == Preset::XdcamHd422;
+                    let rate = if is_422 { "50000k" } else { "35000k" };
+                    arg!("-c:v"); arg!("mpeg2video");
+                    arg!("-g"); arg!("12");
+                    arg!("-pix_fmt"); arg!(if is_422 { "yuv422p" } else { "yuv420p" });
+                    arg!("-color_range"); arg!("1");
+                    arg!("-non_linear_quant"); arg!("1");
+                    arg!("-dc"); arg!("10");
+                    arg!("-intra_vlc"); arg!("1");
+                    arg!("-q:v"); arg!("2");
+                    arg!("-qmin"); arg!("2");
+                    arg!("-qmax"); arg!("12");
+                    arg!("-lmin"); arg!("1*QP2LAMBDA");
+                    arg!("-rc_max_vbv_use"); arg!("1");
+                    arg!("-rc_min_vbv_use"); arg!("1");
+                    arg!("-b:v"); arg!(rate);
+                    arg!("-minrate"); arg!(rate);
+                    arg!("-maxrate"); arg!(rate);
+                    arg!("-bufsize"); arg!("17825792");
+                    arg!("-rc_init_occupancy"); arg!("17825792");
+                    arg!("-sc_threshold"); arg!("1000000000");
+                    arg!("-bf"); arg!("2");
+                }
+                Preset::Bluray => {
+                    // Blu-ray AVC (Shutter's default branch): HRD-constrained
+                    // libx264 with the bluray-compat parameter set.
+                    arg!("-c:v"); arg!("libx264");
+                    arg!("-pix_fmt"); arg!("yuv420p");
+                    arg!("-level"); arg!("4.1");
+                    arg!("-tune"); arg!("film");
+                    let keyint = if o.keyframe_interval > 0 { o.keyframe_interval } else { 60 };
+                    let maxrate = if o.max_video_bitrate_kbps > 0 { o.max_video_bitrate_kbps } else { 40_000 };
+                    arg!("-x264-params");
+                    arg!(&format!("bluray-compat=1:force-cfr=1:weightp=0:bframes=3:ref=3:nal-hrd=vbr:vbv-maxrate={maxrate}:vbv-bufsize=30000:keyint={keyint}:b-pyramid=strict:slices=4:aud=1:colorprim=bt709:transfer=bt709:colormatrix=bt709"));
+                    if bitrate { arg!("-b:v"); arg!(&format!("{}k", o.video_bitrate_kbps)); }
+                    else { arg!("-crf"); arg!(&o.quality.to_string()); }
+                }
+                Preset::Dvd => {
+                    // DVD-Video MPEG-2 at NTSC resolution (Shutter picks PAL for
+                    // 25 fps sources, which needs the source frame rate); the
+                    // shared filter chain forces the 720x480 frame size.
+                    arg!("-c:v"); arg!("mpeg2video");
+                    arg!("-aspect"); arg!("16:9");
+                    if bitrate { arg!("-b:v"); arg!(&format!("{}k", o.video_bitrate_kbps)); }
+                    else { arg!("-b:v"); arg!("6000k"); }
+                }
+                Preset::Dv => {
+                    // DV: fixed 25 Mbit/s NTSC profile; the shared filter chain
+                    // forces the 720x480 DV frame size (Shutter picks PAL for
+                    // 25 fps sources, which needs the source frame rate).
+                    arg!("-c:v"); arg!("dvvideo");
+                    arg!("-b:v"); arg!("25000k");
+                    arg!("-pix_fmt"); arg!("yuv411p");
+                    arg!("-aspect"); arg!("16:9");
+                }
+                Preset::Xavc => {
+                    // XAVC Intra: all-intra 4:2:2 10-bit at a fixed bitrate with
+                    // the x264 filler for constant rate, Shutter's argument set.
+                    let rate = if bitrate { o.video_bitrate_kbps } else { 50_000 };
+                    arg!("-shortest");
+                    arg!("-c:v"); arg!("libx264");
+                    arg!("-me_method"); arg!("tesa");
+                    arg!("-subq"); arg!("9");
+                    arg!("-partitions"); arg!("all");
+                    arg!("-direct-pred"); arg!("auto");
+                    arg!("-psy"); arg!("0");
+                    arg!("-b:v"); arg!(&format!("{rate}k"));
+                    arg!("-bufsize"); arg!(&format!("{rate}k"));
+                    arg!("-level"); arg!("5.1");
+                    arg!("-g"); arg!("0");
+                    arg!("-keyint_min"); arg!("0");
+                    arg!("-x264-params"); arg!("filler=1:force-cfr=1");
+                    arg!("-preset"); arg!("superfast");
+                    arg!("-tune"); arg!("fastdecode");
+                    arg!("-pix_fmt"); arg!("yuv422p10le");
+                }
+                Preset::XavcLongGop => {
+                    // XAVC Long GOP: High profile H.264 with the filler,
+                    // Shutter's argument set.
+                    let rate = if bitrate { o.video_bitrate_kbps } else { 50_000 };
+                    arg!("-shortest");
+                    arg!("-c:v"); arg!("libx264");
+                    arg!("-preset"); arg!(["fast", "medium", "slow"][o.encoder_speed as usize]);
+                    arg!("-profile:v"); arg!("high");
+                    arg!("-level"); arg!("4.2");
+                    arg!("-b:v"); arg!(&format!("{rate}k"));
+                    arg!("-maxrate"); arg!(&format!("{rate}k"));
+                    arg!("-bufsize"); arg!(&format!("{}", rate / 2));
+                    arg!("-g"); arg!("12");
+                    arg!("-bf"); arg!("2");
+                    arg!("-x264-params"); arg!("filler=1:force-cfr=1");
+                    arg!("-movflags"); arg!("+faststart");
+                    arg!("-pix_fmt"); arg!("yuv420p");
+                }
                 Preset::ProRes => { arg!("-c:v"); arg!("prores_ks"); arg!("-profile:v"); arg!("3"); arg!("-pix_fmt"); arg!("yuv422p10le"); }
                 Preset::Dnxhr => { arg!("-c:v"); arg!("dnxhd"); arg!("-profile:v"); arg!("dnxhr_hq"); arg!("-pix_fmt"); arg!("yuv422p"); }
                 // Image sequence exporters write full-range RGB frames;
@@ -1287,12 +1594,16 @@ pub fn build_args_with_loudness(
                 Preset::TiffSequence => { arg!("-c:v"); arg!("tiff"); arg!("-pix_fmt"); arg!("rgb24"); }
                 _ => unreachable!(),
             }
-            if bitrate && o.max_video_bitrate_kbps > 0 {
+            // Presets with a fixed GOP or rate-control policy (the intra
+            // broadcast formats, DV, bluray-compat and DNxHD) keep their own.
+            let fixed_gop = matches!(preset, Preset::AvcIntra | Preset::Xavc | Preset::XavcLongGop
+                | Preset::Bluray | Preset::Dv | Preset::Dnxhd);
+            if bitrate && o.max_video_bitrate_kbps > 0 && !fixed_gop {
                 arg!("-maxrate"); arg!(&format!("{}k", o.max_video_bitrate_kbps));
                 arg!("-bufsize"); arg!(&format!("{}k", o.max_video_bitrate_kbps * 2));
             }
             if o.encoder_threads > 0 { arg!("-threads:v"); arg!(&o.encoder_threads.to_string()); }
-            if o.keyframe_interval > 0 { arg!("-g"); arg!(&o.keyframe_interval.to_string()); }
+            if o.keyframe_interval > 0 && !fixed_gop { arg!("-g"); arg!(&o.keyframe_interval.to_string()); }
             // Video encoders can otherwise silently fall back to 8-bit output.
             // Professional ProRes already uses a fixed 10-bit 4:2:2 format.
             if o.output_bit_depth == 10 {
@@ -1366,8 +1677,8 @@ pub fn build_args_with_loudness(
                 // FFmpeg's limiter works on the CURRENT filter pixel depth,
                 // not the encoded output depth. Convert first, or the 10-bit
                 // limits could be applied to an 8-bit source (crushing it).
-                let format = if preset == Preset::ProRes { "yuv422p10le" }
-                    else if preset == Preset::Dnxhr { "yuv422p" }
+                let format = if matches!(preset, Preset::ProRes | Preset::AvcIntra | Preset::CineForm | Preset::Xavc) { "yuv422p10le" }
+                    else if matches!(preset, Preset::Dnxhr | Preset::Dnxhd | Preset::XdcamHd422) { "yuv422p" }
                     else if o.output_bit_depth == 10 { "yuv420p10le" }
                     else { "yuv420p" };
                 video_filters.push(format!("format={format}"));
@@ -1445,6 +1756,11 @@ pub fn build_args_with_loudness(
             }
             if o.target_width > 0 { video_filters.push(format!("scale={}:-2:flags=lanczos", o.target_width)); }
             if o.sharpen { video_filters.push("unsharp=5:5:1.0:5:5:0.0".into()); }
+            // DV and DVD-Video are fixed-format wrappers and only accept their
+            // NTSC 720x480 frame size; the scale runs last so it always wins.
+            if matches!(preset, Preset::Dv | Preset::Dvd) {
+                video_filters.push("scale=720:480".into());
+            }
             let target_rate = if o.frame_rate_numerator > 0 {
                 Some(format!("{}/{}", o.frame_rate_numerator, o.frame_rate_denominator))
             } else if o.frame_rate > 0 {
@@ -1481,16 +1797,23 @@ pub fn build_args_with_loudness(
                 arg!("-map_metadata"); arg!("-1");
             }
             if o.audio_stream != -2 {
-                if preset == Preset::Vp9 { arg!("-c:a"); arg!("libopus"); }
-                else if matches!(preset, Preset::ProRes | Preset::Dnxhr) { arg!("-c:a"); arg!("pcm_s16le"); }
-                else { arg!("-c:a"); arg!("aac"); arg!("-b:a"); arg!(&format!("{}k", o.audio_bitrate_kbps)); }
-                if o.audio_mix_secondary_stream < 0 && o.cut_ranges.is_empty() {
-                    let filters = audio_filters(o, measurement)?;
-                    if !filters.is_empty() { arg!("-af"); arg!(&filters.join(",")); }
+                match o.audio_codec {
+                    AudioCodec::None => { arg!("-an"); },
+                    AudioCodec::Copy => { arg!("-c:a"); arg!("copy"); },
+                    codec => {
+                        let (encoder, lossy) = video_audio_selection(preset, codec);
+                        arg!("-c:a"); arg!(encoder);
+                        if encoder == "truehd" { arg!("-strict"); arg!("-2"); }
+                        if lossy { arg!("-b:a"); arg!(&format!("{}k", o.audio_bitrate_kbps)); }
+                        if o.audio_mix_secondary_stream < 0 && o.cut_ranges.is_empty() {
+                            let filters = audio_filters(o, measurement)?;
+                            if !filters.is_empty() { arg!("-af"); arg!(&filters.join(",")); }
+                        }
+                        // The pan filter already fixed the output layout when remixing.
+                        if o.audio_channels != 0 && !remix_needed(o) { arg!("-ac"); arg!(&o.audio_channels.to_string()); }
+                        if o.audio_sample_rate != 0 { arg!("-ar"); arg!(&o.audio_sample_rate.to_string()); }
+                    },
                 }
-                // The pan filter already fixed the output layout when remixing.
-                if o.audio_channels != 0 && !remix_needed(o) { arg!("-ac"); arg!(&o.audio_channels.to_string()); }
-                if o.audio_sample_rate != 0 { arg!("-ar"); arg!(&o.audio_sample_rate.to_string()); }
             }
             if matches!(preset, Preset::H264 | Preset::H265) && o.faststart {
                 arg!("-movflags"); arg!("+faststart");
@@ -1509,8 +1832,19 @@ pub fn build_args_with_loudness(
 
 fn tag(preset: Preset) -> &'static str {
     match preset {
-        Preset::H264 => "h264", Preset::H265 => "h265", Preset::Av1 => "av1",
-        Preset::Vp9 => "vp9", Preset::ProRes => "prores", Preset::Dnxhr => "dnxhr",
+        Preset::H264 => "h264", Preset::H265 => "h265", Preset::H266 => "h266",
+        Preset::Av1 => "av1", Preset::Vp8 => "vp8", Preset::Vp9 => "vp9",
+        Preset::ProRes => "prores", Preset::Dnxhd => "dnxhd", Preset::Dnxhr => "dnxhr",
+        Preset::CineForm => "cineform", Preset::Hap => "hap",
+        Preset::QtAnimation => "qt_animation", Preset::Uncompressed => "uncompressed",
+        Preset::Mpeg1 => "mpeg1", Preset::Mpeg2 => "mpeg2", Preset::Mjpeg => "mjpeg",
+        Preset::Theora => "theora", Preset::Wmv => "wmv", Preset::Xvid => "xvid",
+        Preset::Dv => "dv", Preset::Ffv1 => "ffv1",
+        Preset::AvcIntra => "avcintra", Preset::XdcamHd422 => "xdcam_hd422",
+        Preset::XdcamHd35 => "xdcam_hd35", Preset::Bluray => "bluray",
+        Preset::Dvd => "dvd", Preset::Xavc => "xavc", Preset::XavcLongGop => "xavc_long_gop",
+        Preset::Rewrap => "rewrap", Preset::Conform => "conform",
+        Preset::ReplaceAudio => "replace_audio",
         Preset::RemuxMkv => "rewrap", Preset::RemuxMp4 => "rewrap_mp4",
         Preset::RemuxMov => "rewrap_mov",
         Preset::VideoOnly => "video", Preset::PngStill => "still",
@@ -1521,8 +1855,10 @@ fn tag(preset: Preset) -> &'static str {
         Preset::LoudnessReport => "loudness_report", Preset::ExtractSrt => "subtitles",
         Preset::ExtractAss => "subtitles", Preset::FrameMd5 => "checksums",
         Preset::SplitAudio => "split_audio", Preset::ExtractAttachments => "attachments",
-        Preset::Wav => "wav", Preset::Flac => "flac",
-        Preset::Mp3 => "mp3", Preset::Aac => "aac", Preset::Opus => "opus",
+        Preset::Wav => "wav", Preset::Aiff => "aiff", Preset::Flac => "flac",
+        Preset::Alac => "alac", Preset::Mp3 => "mp3", Preset::Aac => "aac",
+        Preset::Ac3 => "ac3", Preset::Opus => "opus", Preset::Vorbis => "vorbis",
+        Preset::Eac3 => "eac3", Preset::TrueHd => "truehd",
     }
 }
 
@@ -2198,7 +2534,7 @@ mod tests {
             use_video_bitrate: false, two_pass: false, video_bitrate_kbps: 4000,
             max_video_bitrate_kbps: 0, encoder_speed: 1, encoder_threads: 0,
             keyframe_interval: 0, faststart: true,
-            target_width: 0, audio_bitrate_kbps: 192,
+            target_width: 0, audio_bitrate_kbps: 192, audio_codec: AudioCodec::Auto,
             start_seconds: 0.0, end_seconds: 0.0, normalize_audio: false, normalization_target_lufs: -16,
             audio_fade_in_seconds: 0.0, video_fade_in_seconds: 0.0,
             audio_fade_out_seconds: 0.0, video_fade_out_seconds: 0.0,
@@ -2442,6 +2778,16 @@ mod tests {
                 o.audio_channel_extract = 0;
                 o.source_audio_channels = 2;
             }
+            if preset == Preset::Dnxhd {
+                // DNxHD demands an explicit target bitrate (validation rule).
+                o.use_video_bitrate = true;
+            }
+            if preset == Preset::ReplaceAudio {
+                // The replace-audio function swaps in an external file.
+                let replacement = input.with_file_name("rust-encoder-replacement.wav");
+                std::fs::write(&replacement, b"audio").unwrap();
+                o.audio_replacement = Some(replacement.clone());
+            }
             if matches!(preset, Preset::PngSequence | Preset::JpegSequence
                 | Preset::TiffSequence) {
                 // Sequence exports are frame dumps without audio.
@@ -2451,6 +2797,7 @@ mod tests {
             assert!(args.iter().any(|a| a.as_os_str() == input.as_os_str()), "{preset:?}");
             assert!(!args.is_empty(), "{preset:?}");
         }
+        let _ = std::fs::remove_file(input.with_file_name("rust-encoder-replacement.wav"));
         std::fs::remove_file(input).unwrap();
     }
     #[test]
@@ -4002,6 +4349,211 @@ mod tests {
     subs.cut_ranges = (0..65).map(|i| (f64::from(i), f64::from(i) + 1.0)).collect();
     assert!(validate_options(&subs).is_err());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn catalog_video_presets_emit_verified_ffmpeg_encoders() {
+    let dir = std::env::temp_dir().join(format!("rust-encoder-catalog-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("source.mkv");
+    fs::write(&input, b"fixture").unwrap();
+    // Encoder pairs verified against the bundled FFmpeg build.
+    let cases: [(Preset, &[(&str, &str)]); 24] = [
+        (Preset::H266, &[("-c:v", "libvvenc"), ("-pix_fmt", "yuv420p10le")]),
+        (Preset::Vp8, &[("-c:v", "libvpx"), ("-row-mt", "1")]),
+        (Preset::Dnxhd, &[("-c:v", "dnxhd"), ("-pix_fmt", "yuv422p"), ("-b:v", "4000k")]),
+        (Preset::CineForm, &[("-c:v", "cfhd"), ("-pix_fmt", "yuv422p10")]),
+        (Preset::Hap, &[("-c:v", "hap"), ("-chunks", "4")]),
+        (Preset::QtAnimation, &[("-c:v", "qtrle")]),
+        (Preset::Uncompressed, &[("-c:v", "rawvideo"), ("-pix_fmt", "uyvy422"), ("-vtag", "2vuy")]),
+        (Preset::Mpeg1, &[("-c:v", "mpeg1video")]),
+        (Preset::Mpeg2, &[("-c:v", "mpeg2video")]),
+        (Preset::Mjpeg, &[("-c:v", "mjpeg")]),
+        (Preset::Theora, &[("-c:v", "libtheora")]),
+        (Preset::Wmv, &[("-c:v", "wmv2")]),
+        (Preset::Xvid, &[("-c:v", "libxvid")]),
+        (Preset::Dv, &[("-c:v", "dvvideo"), ("-b:v", "25000k"), ("-pix_fmt", "yuv411p")]),
+        (Preset::Ffv1, &[("-c:v", "ffv1"), ("-level", "3")]),
+        (Preset::AvcIntra, &[("-c:v", "libx264"), ("-avcintra-class", "100"), ("-b:v", "100M")]),
+        (Preset::XdcamHd422, &[("-c:v", "mpeg2video"), ("-pix_fmt", "yuv422p"), ("-b:v", "50000k")]),
+        (Preset::XdcamHd35, &[("-c:v", "mpeg2video"), ("-pix_fmt", "yuv420p"), ("-b:v", "35000k")]),
+        (Preset::Bluray, &[("-c:v", "libx264"), ("-level", "4.1")]),
+        (Preset::Dvd, &[("-c:v", "mpeg2video"), ("-aspect", "16:9")]),
+        (Preset::Xavc, &[("-c:v", "libx264"), ("-g", "0"), ("-pix_fmt", "yuv422p10le")]),
+        (Preset::XavcLongGop, &[("-c:v", "libx264"), ("-profile:v", "high"), ("-g", "12")]),
+        (Preset::H264, &[("-c:v", "libx264")]),
+        (Preset::Vp9, &[("-c:v", "libvpx-vp9")]),
+    ];
+    for (preset, expected) in cases {
+        let mut o = options(preset);
+        if preset == Preset::Dnxhd { o.use_video_bitrate = true; }
+        let args: Vec<String> = build_args(&input, &dir.join(format!("out-{:?}.bin", preset)), &o).unwrap()
+            .into_iter().map(|x| x.to_string_lossy().into_owned()).collect();
+        for &(flag, value) in expected {
+            assert!(args.windows(2).any(|p| p[0] == flag && p[1] == value),
+                "{preset:?} missing {flag} {value}: {args:?}");
+        }
+    }
+    // DV/DVD force the NTSC frame size; Blu-ray carries the compat string.
+    let o = options(Preset::Dv);
+    let args: Vec<String> = build_args(&input, &dir.join("dv.mov"), &o).unwrap()
+        .into_iter().map(|x| x.to_string_lossy().into_owned()).collect();
+    assert!(args.iter().any(|a| a.contains("scale=720:480")), "{args:?}");
+    let o = options(Preset::Bluray);
+    let args: Vec<String> = build_args(&input, &dir.join("bd.mkv"), &o).unwrap()
+        .into_iter().map(|x| x.to_string_lossy().into_owned()).collect();
+    assert!(args.iter().any(|a| a.contains("bluray-compat=1")), "{args:?}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn catalog_audio_presets_emit_verified_encoders() {
+    let dir = std::env::temp_dir().join(format!("rust-encoder-audio-cat-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("source.mkv");
+    fs::write(&input, b"fixture").unwrap();
+    let cases = [
+        (Preset::Aiff, "pcm_s24be"),
+        (Preset::Alac, "alac"),
+        (Preset::Ac3, "ac3"),
+        (Preset::Vorbis, "libvorbis"),
+        (Preset::Eac3, "eac3"),
+        (Preset::TrueHd, "truehd"),
+    ];
+    for (preset, encoder) in cases {
+        let o = options(preset);
+        let args: Vec<String> = build_args(&input, &dir.join(format!("out-{:?}.bin", preset)), &o).unwrap()
+            .into_iter().map(|x| x.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|p| p[0] == "-c:a" && p[1] == encoder),
+            "{preset:?} missing {encoder}: {args:?}");
+    }
+    // TrueHD is experimental and needs -strict -2; lossy formats carry -b:a.
+    let o = options(Preset::TrueHd);
+    let args: Vec<String> = build_args(&input, &dir.join("thd.bin"), &o).unwrap()
+        .into_iter().map(|x| x.to_string_lossy().into_owned()).collect();
+    assert!(args.windows(2).any(|p| p[0] == "-strict" && p[1] == "-2"), "{args:?}");
+    let o = options(Preset::Ac3);
+    let args: Vec<String> = build_args(&input, &dir.join("ac3.bin"), &o).unwrap()
+        .into_iter().map(|x| x.to_string_lossy().into_owned()).collect();
+    assert!(args.windows(2).any(|p| p[0] == "-b:a" && p[1] == "192k"), "{args:?}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn audio_codec_override_selects_encoder_and_container_default() {
+    let dir = std::env::temp_dir().join(format!("rust-encoder-acodec-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("source.mkv");
+    fs::write(&input, b"fixture").unwrap();
+    let run = |preset: Preset, codec: AudioCodec, name: &str| -> Vec<String> {
+        let mut o = options(preset);
+        o.audio_codec = codec;
+        build_args(&input, &dir.join(name), &o).unwrap()
+            .into_iter().map(|x| x.to_string_lossy().into_owned()).collect()
+    };
+    // Auto keeps the container-safe default: AAC for MP4, Opus for WebM,
+    // PCM for the MXF broadcast wrappers.
+    let args = run(Preset::H264, AudioCodec::Auto, "a.mp4");
+    assert!(args.windows(2).any(|p| p[0] == "-c:a" && p[1] == "aac"), "{args:?}");
+    let args = run(Preset::Vp8, AudioCodec::Auto, "b.webm");
+    assert!(args.windows(2).any(|p| p[0] == "-c:a" && p[1] == "libopus"), "{args:?}");
+    let args = run(Preset::Xavc, AudioCodec::Auto, "c.mxf");
+    assert!(args.windows(2).any(|p| p[0] == "-c:a" && p[1] == "pcm_s16le"), "{args:?}");
+    // Explicit overrides replace the default encoder.
+    let args = run(Preset::H264, AudioCodec::Vorbis, "d.mp4");
+    assert!(args.windows(2).any(|p| p[0] == "-c:a" && p[1] == "libvorbis"), "{args:?}");
+    assert!(args.windows(2).any(|p| p[0] == "-b:a" && p[1] == "192k"), "{args:?}");
+    // Copy bypasses the encoder; None drops the audio entirely.
+    let args = run(Preset::H264, AudioCodec::Copy, "e.mp4");
+    assert!(args.windows(2).any(|p| p[0] == "-c:a" && p[1] == "copy"), "{args:?}");
+    let args = run(Preset::H264, AudioCodec::None, "f.mp4");
+    assert!(args.contains(&"-an".to_string()), "{args:?}");
+    // Copy/None cannot carry audio processing.
+    let mut o = options(Preset::H264);
+    o.audio_codec = AudioCodec::Copy;
+    o.audio_gain_db = 3.0;
+    assert!(validate_options(&o).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stream_copy_functions_build_copy_commands() {
+    let dir = std::env::temp_dir().join(format!("rust-encoder-copyfn-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("source.mkv");
+    fs::write(&input, b"fixture").unwrap();
+    let to_text = |args: Vec<OsString>| -> Vec<String> {
+        args.into_iter().map(|x| x.to_string_lossy().into_owned()).collect()
+    };
+    // Rewrap copies everything into the new container by default.
+    let o = options(Preset::Rewrap);
+    let args = to_text(build_args(&input, &dir.join("r.mkv"), &o).unwrap());
+    assert!(args.windows(2).any(|p| p[0] == "-map" && p[1] == "0"), "{args:?}");
+    assert!(args.windows(2).any(|p| p[0] == "-c" && p[1] == "copy"), "{args:?}");
+    // An explicit audio codec re-encodes only the audio.
+    let mut o = options(Preset::Rewrap);
+    o.audio_codec = AudioCodec::Mp3;
+    let args = to_text(build_args(&input, &dir.join("r2.mkv"), &o).unwrap());
+    assert!(args.windows(2).any(|p| p[0] == "-c:v" && p[1] == "copy"), "{args:?}");
+    assert!(args.windows(2).any(|p| p[0] == "-c:a" && p[1] == "libmp3lame"), "{args:?}");
+    // Conform is a lossless pass-through; a target rate is refused.
+    let o = options(Preset::Conform);
+    let args = to_text(build_args(&input, &dir.join("c.mkv"), &o).unwrap());
+    assert!(args.windows(2).any(|p| p[0] == "-c" && p[1] == "copy"), "{args:?}");
+    let mut o = options(Preset::Conform);
+    o.frame_rate = 25;
+    assert!(build_args(&input, &dir.join("c2.mkv"), &o).is_err());
+    // Replace audio copies the video and encodes the replacement track.
+    let replacement = dir.join("voice.wav");
+    fs::write(&replacement, b"audio").unwrap();
+    let mut o = options(Preset::ReplaceAudio);
+    o.audio_replacement = Some(replacement.clone());
+    let args = to_text(build_args(&input, &dir.join("p.mkv"), &o).unwrap());
+    assert!(args.windows(2).any(|p| p[0] == "-c:v" && p[1] == "copy"), "{args:?}");
+    assert!(args.windows(2).any(|p| p[0] == "-c:a" && p[1] == "aac"), "{args:?}");
+    assert!(args.contains(&replacement.to_string_lossy().into_owned()), "{args:?}");
+    // The function refuses to run without a replacement file.
+    let o = options(Preset::ReplaceAudio);
+    assert!(validate_options(&o).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn broadcast_presets_refuse_unsupported_subtitle_muxing() {
+    // MXF/AVI/WMV/MPG/Ogg outputs cannot carry subtitle streams
+    // (verified against the bundled FFmpeg muxers).
+    for preset in [Preset::Xavc, Preset::XavcLongGop, Preset::AvcIntra,
+        Preset::XdcamHd422, Preset::XdcamHd35, Preset::Xvid, Preset::Wmv,
+        Preset::Mpeg1, Preset::Mpeg2, Preset::Dvd, Preset::Theora] {
+        let mut o = options(preset);
+        o.subtitle_stream = 0;
+        let err = validate_options(&o).unwrap_err();
+        assert!(err.contains("cannot contain a subtitle stream"), "{preset:?}: {err}");
+    }
+    // MKV/MOV/MP4/WebM outputs keep muxing subtitles.
+    for preset in [Preset::Bluray, Preset::Ffv1, Preset::CineForm, Preset::H266,
+        Preset::Vp8, Preset::Dnxhd] {
+        let mut o = options(preset);
+        if preset == Preset::Dnxhd { o.use_video_bitrate = true; }
+        o.subtitle_stream = 0;
+        assert!(validate_options(&o).is_ok(), "{preset:?}");
+    }
+    // Burn-in renders pixels and stays available everywhere.
+    let mut o = options(Preset::Xavc);
+    o.subtitle_stream = 0;
+    o.subtitle_burn_in = true;
+    o.external_subtitle = Some(PathBuf::from("sub.srt"));
+    assert!(validate_options(&o).is_ok());
+}
+
+#[test]
+fn dnxhd_requires_target_bitrate() {
+    let o = options(Preset::Dnxhd);
+    let err = validate_options(&o).unwrap_err();
+    assert!(err.contains("DNxHD"), "{err}");
+    let mut o = options(Preset::Dnxhd);
+    o.use_video_bitrate = true;
+    assert!(validate_options(&o).is_ok());
 }
 
 }

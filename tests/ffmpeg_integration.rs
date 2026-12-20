@@ -1,6 +1,6 @@
 //! End-to-end FFmpeg tests. Skipped on development machines without FFmpeg.
 //! Linux CI installs FFmpeg so these are exercised there.
-use rust_encoder::{encode, preview_stream, audio_preview, model::{HardwareEncoder, EncodeOptions, Preset}};
+use rust_encoder::{encode, preview_stream, audio_preview, model::{AudioCodec, HardwareEncoder, EncodeOptions, Preset}};
 use std::{fs, path::{Path, PathBuf}, process::Command,
     sync::{Arc, atomic::AtomicBool}, time::Duration};
 
@@ -11,7 +11,7 @@ fn options(preset: Preset) -> EncodeOptions {
         use_video_bitrate: false, two_pass: false, video_bitrate_kbps: 4000,
         max_video_bitrate_kbps: 0, encoder_speed: 1, encoder_threads: 0,
         keyframe_interval: 0, faststart: true,
-        target_width: 0, audio_bitrate_kbps: 128,
+        target_width: 0, audio_bitrate_kbps: 128, audio_codec: AudioCodec::Auto,
         start_seconds: 0.0, end_seconds: 0.0, normalize_audio: false, normalization_target_lufs: -16, audio_fade_in_seconds: 0.0, video_fade_in_seconds: 0.0, audio_fade_out_seconds: 0.0, video_fade_out_seconds: 0.0,
         hardware_encoder: HardwareEncoder::Software, frame_rate: 0, frame_rate_numerator: 0, frame_rate_denominator: 1,
         crop_width: 0, crop_height: 0, crop_x: 0, crop_y: 0,
