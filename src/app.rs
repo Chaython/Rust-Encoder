@@ -1555,7 +1555,11 @@ impl EncoderApp {
                     job.input.clone(), self.waveform_tracks, self.sender.clone());
             }
         }
-        if info.video_codec.is_none() || self.native_video.is_some() || self.native_audio.is_some() { return; }
+        // Paused: hold the frozen frame instead of re-decoding a thumbnail over
+        // it. The re-decode replaced the picture mid-pause and, on a decode
+        // error, cleared the texture and collapsed the viewer.
+        if info.video_codec.is_none() || self.native_video.is_some() || self.native_audio.is_some()
+            || self.native_paused_job == self.selected_job { return; }
         let seek_ms = (self.preview_requested_seconds.max(0.0) * 1000.0).round() as u64;
         if self.preview_loading || self.preview_for == Some((id, seek_ms)) { return; }
         self.preview_for = Some((id, seek_ms));
