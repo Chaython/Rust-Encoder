@@ -509,6 +509,9 @@ pub struct EncoderApp {
     /// accelerates (video-player style). seek_hold_last paces the repeats.
     seek_hold: Option<(i32, Instant)>,
     seek_hold_last: Instant,
+    /// Base size + locked edge directions for the current frameless-window
+    /// edge-resize drag (size, resize-x, resize-y).
+    window_resize_base: Option<(egui::Vec2, bool, bool)>,
     current: Option<Running>,
     process_queue: bool,
     notice: String,
@@ -614,6 +617,7 @@ impl EncoderApp {
             waveform_volume: None,
             seek_hold: None,
             seek_hold_last: Instant::now(),
+            window_resize_base: None,
             current: None,
             process_queue: false,
             notice: String::new(),
@@ -4316,6 +4320,51 @@ impl eframe::App for EncoderApp {
             .map(|file| file.path().to_path_buf()).collect());
         if !dropped_files.is_empty() { self.add_files(dropped_files); }
         shutter_theme::apply(ui.ctx(), self.settings.dark_theme);
+
+        // Frameless-window edge resize: the window is undecorated (no OS
+        // frame to grab), so the right and bottom edges — and the corner
+        // between them — drag-resize the window through viewport commands.
+        // Left/top edges are deliberately unsupported: resizing from those
+        // would also move the window origin, which egui's viewport commands
+        // cannot express. The top band is excluded so title-bar drags on the
+        // far right do not also resize the window.
+        const RESIZE_EDGE: f32 = 7.0;
+        let viewport = ui.ctx().viewport_rect();
+        let pointer = ui.input(|i| i.pointer.latest_pos());
+        let top_zone = pointer.is_some_and(|p| p.y <= viewport.top() + 40.0);
+        let near_right = pointer.is_some_and(|p| p.x >= viewport.right() - RESIZE_EDGE) && !top_zone;
+        let near_bottom = pointer.is_some_and(|p| p.y >= viewport.bottom() - RESIZE_EDGE);
+        let dragging_edge = ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary))
+            && (near_right || near_bottom || self.window_resize_base.is_some());
+        ui.ctx().set_cursor_icon(if dragging_edge || near_right || near_bottom {
+            if near_right && near_bottom { egui::CursorIcon::ResizeNwSe }
+            else if near_right { egui::CursorIcon::ResizeHorizontal }
+            else { egui::CursorIcon::ResizeVertical }
+        } else {
+            egui::CursorIcon::Default
+        });
+        if dragging_edge {
+            match self.window_resize_base {
+                Some((base_size, dir_right, dir_bottom)) => {
+                    // Delta-based: accumulate pointer movement onto the size
+                    // the drag started from, in the locked edge direction.
+                    let delta = ui.input(|i| i.pointer.delta());
+                    let mut new_size = base_size;
+                    if dir_right { new_size.x += delta.x; }
+                    if dir_bottom { new_size.y += delta.y; }
+                    new_size = new_size.max(egui::vec2(740.0, 550.0)); // main.rs minimum
+                    self.window_resize_base = Some((new_size, dir_right, dir_bottom));
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(new_size));
+                }
+                None => {
+                    // First frame of the drag: lock the edge direction and
+                    // base size; movement applies from the next frame on.
+                    self.window_resize_base = Some((viewport.size(), near_right, near_bottom));
+                }
+            }
+        } else {
+            self.window_resize_base = None;
+        }
 
         // Shutter chrome: round the window corners on Windows 11 (a silent
         // no-op on Windows 10 or when the handle cannot be found). The window
