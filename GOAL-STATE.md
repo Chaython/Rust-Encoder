@@ -174,7 +174,17 @@ more containers MXF/AVI/TS for rewrap, GPU capability matrix, two-pass AV1, ...)
   Drag fix b4f70ba diff reviewed: sound (extents pre-captured, drag widget
   before controls, ±6px matches band margin).
 
-## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)
+- Round 6: BEHAVIORAL verification (process-level, no UI automation needed):
+  generated 4:3 test video (640x480 -> thumbnails decode 640x480, the exact
+  aspect that panicked before the dimension fix). Stage 1: app + user's real
+  queue (MiniMax_H3_00007_.mp4) -> alive after 8s, zero stderr (no panic).
+  Stage 2: queue seeded with 4:3 video -> probe + preview decode + cache insert
+  + paint -> alive after 10s, zero stderr. User queue.json backed up, restored,
+  backup removed; test video cleaned. Frame-step BUTTON clicks remain untested
+  (needs UIA consent / user eyes), but the decode->cache->paint pipeline is
+  verified end-to-end at process level.
+
+## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)
 goal-2e9c38f6 COMPLETE 2026-12-20: 187/0/1 tests, .enc import, visual identity
 user-confirmed (chrome, layout, pause fix 0c55405, idle preview a8b19e7, BMP pipes
 204e485). Full detail in git history and earlier session logs.
