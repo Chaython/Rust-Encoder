@@ -22,6 +22,10 @@ Previous goal goal-2e9c38f6 (full parity + visual identity) COMPLETE, user-confi
   'Stream copy' in preset_combo (pre-existing catch-all misgrouping); (3) doc wording
   'keyframe-accurate' -> 'keyframe-snapped' in ROADMAP/FEATURE_PARITY.
 - Commit 2d0fbb3 = main work; follow-up commit = gate fixes. Task-3 completed.
+- GOAL STATUS: COMPLETE (marked 2026-12-20, goal round 2). Objective achieved:
+  .enc presets importable (full Shutter catalog), Cut-without-re-encoding shipped,
+  gate PASS, tests 198/0/1. Commits 2d0fbb3 + 5981de4. No further work unless the
+  user opens a new goal.
 - Parity backlog for future goals (from FEATURE_PARITY): more rewrap containers
   (MXF/AVI/TS), 12-bit output, GPU capability matrix/fallback, true two-pass AV1,
   offline detection/VMAF, EDL interchange. NOT done this round by design.
