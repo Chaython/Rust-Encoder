@@ -119,6 +119,19 @@ more containers MXF/AVI/TS for rewrap, GPU capability matrix, two-pass AV1, ...)
      merged teammate work existed; Lead self-review + independent re-run instead.
 
 ## Post-goal bug fixes placeholder## Goal goal-4f911538 round log (bug hunt + push)
+- Round 2: DISCOVERY — origin (Chaython/Rust-Encoder, public, default main) holds the
+  REAL 232-commit history (root 2026-10-14, tip 'Big update' 2026-11-05). Local master
+  is a separately re-initialized repo (root f643eba 'Baseline v0.9.2' 2026-12-19) with
+  the December parity work + tonight's fixes. UNRELATED histories; trees differ 38 files
+  (+8232/-13273). Force-push would destroy upstream history — rejected.
+  Three ask_user_question attempts timed out (user absent). Backup tag created:
+  backup/local-parity-20261220 -> 7c28fa1 (local). SAFE DEFAULT: push local master to
+  new branch parity-december-20261220 (reversible; main untouched). Reconciliation
+  (port-to-main / merge / force) remains a USER DECISION — do not force or merge
+  without explicit answer. If user returns wanting main updated: port December delta
+  onto origin/main case-by-case, verify build+tests, then fast-forward main.
+
+## Prior goal history
 - Round 1: found+fixed 3 latent bug classes (0b37226): queue persistence had the
   same one-shot tmp+rename AV-contention bug as settings (errors swallowed with
   let _) -> now shares model::write_atomic_with_retry; save_when_idle dropped
