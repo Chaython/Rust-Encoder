@@ -148,3 +148,61 @@ pub fn section_body(ui: &mut egui::Ui, add_body: impl FnOnce(&mut egui::Ui)) {
         .corner_radius(CornerRadius::same(PANEL_RADIUS as u8))
         .show(ui, add_body);
 }
+
+// ---------------------------------------------------------------------------
+// Left-column workflow helpers (Shutter ChooseFiles / ChooseFunction /
+// Destination / Progress panels)
+// ---------------------------------------------------------------------------
+
+/// Shutter-style pill action button (btnBrowse / btnStart / btnCancel use the
+/// Montserrat bold font on the c42 button with `Button.arc = 99`). Colors come
+/// from the applied theme (inactive c42 + c50 hairline, hover c60 + accent
+/// stroke, active themeColor); this only adds Shutter's pill shape.
+pub fn pill_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let button = egui::Button::new(text).corner_radius(PILL_RADIUS as u8);
+    ui.add_enabled(enabled, button)
+}
+
+/// Frame for a left-column workflow panel: c30 fill, c42 hairline border and
+/// PANEL_RADIUS corners — the CollapsiblePanel look with displayIcon=false.
+pub fn left_panel_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(C30)
+        .stroke(Stroke::new(1.0, C42))
+        .corner_radius(CornerRadius::same(PANEL_RADIUS as u8))
+        .inner_margin(egui::Margin::same(8))
+}
+
+/// Near-white bold panel title, like CollapsiblePanel's section titles.
+pub fn panel_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).color(EBEBF0).strong().size(14.0));
+}
+
+/// Shutter-style fully rounded progress bar (Progress.java `progressBar`:
+/// c42 track, themeColor fill, c50 1 px border, arc 99) with an optional
+/// centered readout such as "0%".
+pub fn progress_bar(ui: &mut egui::Ui, fraction: f32, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 14.0),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter();
+    let radius = rect.height() / 2.0;
+    painter.rect_filled(rect, radius, C42);
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction > 0.0 {
+        let width = (rect.width() * fraction).max(radius * 2.0).min(rect.width());
+        let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(width, rect.height()));
+        painter.rect_filled(fill_rect, radius, THEME_COLOR);
+    }
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, C50), egui::StrokeKind::Inside);
+    if !text.is_empty() {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(10.0),
+            C225,
+        );
+    }
+}
