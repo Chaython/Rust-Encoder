@@ -49,13 +49,19 @@ jobs:
         shell: python
         run: |
           import os
+          import re
           import subprocess
           from pathlib import Path
           platform = os.environ['RUNNER_OS'].lower()
           exe = Path('target/release/rust-encoder' + ('.exe' if platform == 'windows' else '')).resolve()
           result = subprocess.run([str(exe), '--version'], check=True, capture_output=True, text=True, timeout=20)
           print(result.stdout.strip())
-          assert result.stdout.strip() == 'Rust Encoder 0.1.0', result.stdout
+          # Version-agnostic: compare against Cargo.toml so future version
+          # bumps do not stale the assertion (it once pinned 0.1.0 and
+          # failed every tag after the 1.0.0 bump).
+          cargo = Path('Cargo.toml').read_text(encoding='utf-8')
+          version = re.search(r'^version = "([^"]+)"', cargo, re.M).group(1)
+          assert result.stdout.strip() == f'Rust Encoder {version}', result.stdout
       - name: Package portable binary
         shell: python
         run: |
