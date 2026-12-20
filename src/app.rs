@@ -1839,12 +1839,12 @@ impl EncoderApp {
                 "selected-audio-waveform", image, egui::TextureOptions::LINEAR,
             ));
         }
+        let viewer_width = ui.available_width().max(1.0);
+        let viewer_height = (viewer_width * 0.5625).clamp(180.0, 440.0);
         if let Some(texture) = &self.preview_texture {
             // Center the picture in an adaptable viewing area instead of
             // pinning a tiny 190 px thumbnail to the top of the preview.
             let source = texture.size_vec2();
-            let viewer_width = ui.available_width().max(1.0);
-            let viewer_height = (viewer_width * 0.5625).clamp(180.0, 440.0);
             let scale = (viewer_width / source.x).min(viewer_height / source.y);
             let displayed = source * scale.max(0.01);
             ui.allocate_ui_with_layout(
@@ -1855,17 +1855,37 @@ impl EncoderApp {
                     ui.image((texture.id(), displayed));
                 },
             );
-        } else if let Some(error) = &self.preview_error {
-            ui.small(error);
-        } else if self.selected_job.is_some() {
-            if self.jobs.iter().find(|j| Some(j.id) == self.selected_job)
-                .and_then(|j| j.media.as_ref()).is_some_and(|m| m.video_codec.is_none()) {
-                ui.small("Audio-only media: waveform and timeline below.");
-            } else {
-                ui.small("Waiting for a video preview…");
-            }
         } else {
-            ui.small("Select a file to inspect its video frame and metadata.");
+            // Keep the viewing area at its 16:9 size when nothing is playing
+            // so the pane holds the Shutter-style player footprint instead of
+            // collapsing to a text line.
+            let message = if let Some(error) = &self.preview_error {
+                error.clone()
+            } else if self.selected_job.is_some() {
+                if self.jobs.iter().find(|j| Some(j.id) == self.selected_job)
+                    .and_then(|j| j.media.as_ref()).is_some_and(|m| m.video_codec.is_none()) {
+                    "Audio-only media: waveform and timeline below.".to_owned()
+                } else {
+                    "Waiting for a video preview…".to_owned()
+                }
+            } else {
+                "Select a file to inspect its video frame and metadata.".to_owned()
+            };
+            let frame = egui::Frame::default()
+                .fill(shutter_theme::C25)
+                .corner_radius(shutter_theme::PANEL_RADIUS)
+                .inner_margin(egui::Margin::same(8));
+            frame.show(ui, |ui| {
+                let inner_w = (viewer_width - 16.0).max(1.0);
+                let inner_h = (viewer_height - 16.0).max(1.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(inner_w, inner_h),
+                    egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                    |ui| {
+                        ui.label(egui::RichText::new(message).color(shutter_theme::C120));
+                    },
+                );
+            });
         }
         let selected = self.jobs.iter().find(|j| Some(j.id) == self.selected_job)
             .and_then(|j| j.media.as_ref()).cloned();
