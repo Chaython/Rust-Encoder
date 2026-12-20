@@ -13,7 +13,19 @@ in cut exports; (3) etc — further parity items in later rounds.
 Working dir: C:\Users\Chay\Down\Git\rust-encoder. Lead = Local Qwen (text-only).
 Previous goal goal-2e9c38f6 (full parity + visual identity) COMPLETE, user-confirmed.
 
-## Status — round 2 (2026-12-20): T1+T2 DONE, merged tree green, gate running
+## Status — round 2 FINAL (2026-12-20): COMPLETE — gate PASS, fixes committed
+- Final gate (Local Qwen 'gate', read-only): TASK-1 PASS, TASK-2 PASS, SCOPE PASS,
+  4 minor non-blocking findings.
+- Gate fixes applied + re-verified (198/0/1 green): (1) dropped the unreachable/
+  misleading ReplaceAudio skipped-note in shutter_preset.rs (validate_options already
+  errors first with the exact reason); (2) Rewrap/Conform/ReplaceAudio now group under
+  'Stream copy' in preset_combo (pre-existing catch-all misgrouping); (3) doc wording
+  'keyframe-accurate' -> 'keyframe-snapped' in ROADMAP/FEATURE_PARITY.
+- Commit 2d0fbb3 = main work; follow-up commit = gate fixes. Task-3 completed.
+- Parity backlog for future goals (from FEATURE_PARITY): more rewrap containers
+  (MXF/AVI/TS), 12-bit output, GPU capability matrix/fallback, true two-pass AV1,
+  offline detection/VMAF, EDL interchange. NOT done this round by design.
+
 - Merged test re-run (Lead): 198 passed / 0 failed / 1 ignored
   (133 lib + 36 bin + 29 FFmpeg integration). Baseline was 187/0/1.
 - ENVIRONMENT ARTIFACT (not code): the Lead sandboxed pwsh denies test-binary

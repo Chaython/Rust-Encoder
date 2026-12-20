@@ -127,11 +127,9 @@ pub fn import_xml(xml: &str, base: &Settings) -> Result<ImportResult, String> {
     };
     settings.preset = preset;
     applied.push(format!("Function: {function}"));
-    // ReplaceAudio needs the user to pick a replacement audio file in the app; the
-    // function itself imports fine, so flag the manual follow-up rather than failing.
-    if matches!(preset, Preset::ReplaceAudio) {
-        skipped.push(format!("Replace audio: choose the replacement audio file in the app before encoding"));
-    }
+    // ReplaceAudio needs a replacement audio file; when the base settings do not
+    // carry one, the validate_options call below fails first with that exact reason,
+    // and when they do, the selection is already in place — so no extra note is needed.
     // Legacy components store UI display strings. Keep only values we can
     // confidently translate and report the remainder to the user.
     if let Some(accel) = get("comboAccel") {

@@ -2339,7 +2339,11 @@ impl EncoderApp {
                         let group = if preset.video() { "Video codecs" }
                             else if preset.audio_only() { "Audio" }
                             else if preset.report() || preset == Preset::FrameMd5 { "Analysis" }
-                            else if matches!(preset, Preset::RemuxMkv | Preset::RemuxMp4 | Preset::RemuxMov | Preset::VideoOnly | Preset::Cut) { "Stream copy" }
+                            else if matches!(preset,
+                                Preset::Rewrap | Preset::Conform | Preset::ReplaceAudio | Preset::RemuxMkv
+                                    | Preset::RemuxMp4 | Preset::RemuxMov | Preset::VideoOnly | Preset::Cut) {
+                            "Stream copy"
+                        }
                             else { "Images & subtitles" };
                         if group == category {
                             let mut item = ui.selectable_value(&mut self.settings.preset, preset, preset.label());
