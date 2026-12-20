@@ -340,13 +340,23 @@ fn validate_media_tracks_in_job(options: &EncodeOptions, info: &MediaInfo) -> Re
     validate_audio_tracks_in_job(options, info.audio_tracks.len())
 }
 
-/// Bounded cache of decoded preview frames (source position in ms -> RGBA),
+/// One decoded preview frame with its real pixel size. Native-playback
+/// frames are always 640x360, but thumbnail decodes keep the source aspect
+/// (scale=640:-2), so dimensions must travel with the pixels.
+#[derive(Clone)]
+struct CachedFrame {
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+}
+
+/// Bounded cache of decoded preview frames (source position in ms -> frame),
 /// so frame stepping paints instantly from memory instead of cold-spawning
 /// FFmpeg for every step. Eviction drops the frame furthest from the most
 /// recent position; the cap bounds memory (preview frames are small).
 #[derive(Default)]
 struct PreviewFrameCache {
-    frames: std::collections::BTreeMap<u64, Vec<u8>>,
+    frames: std::collections::BTreeMap<u64, CachedFrame>,
     cap: usize,
     last: Option<u64>,
 }
@@ -356,9 +366,9 @@ impl PreviewFrameCache {
         Self { frames: std::collections::BTreeMap::new(), cap, last: None }
     }
 
-    fn insert(&mut self, position_ms: u64, rgba: Vec<u8>) {
+    fn insert(&mut self, position_ms: u64, width: usize, height: usize, rgba: Vec<u8>) {
         self.last = Some(position_ms);
-        self.frames.insert(position_ms, rgba);
+        self.frames.insert(position_ms, CachedFrame { width, height, rgba });
         while self.frames.len() > self.cap {
             let Some(last) = self.last else { break };
             let Some(&furthest) = self.frames.keys().max_by_key(|k| k.abs_diff(last)) else { break };
@@ -367,17 +377,17 @@ impl PreviewFrameCache {
     }
 
     /// Nearest cached frame within `tolerance_ms` of the requested position.
-    fn lookup(&self, position_ms: u64, tolerance_ms: u64) -> Option<&[u8]> {
-        let mut best: Option<(u64, &[u8])> = None;
-        for (key, rgba) in &self.frames {
+    fn lookup(&self, position_ms: u64, tolerance_ms: u64) -> Option<&CachedFrame> {
+        let mut best: Option<(u64, &CachedFrame)> = None;
+        for (key, frame) in &self.frames {
             let distance = key.abs_diff(position_ms);
             if distance <= tolerance_ms
                 && best.map_or(true, |(best_distance, _)| distance < best_distance)
             {
-                best = Some((*key, rgba));
+                best = Some((*key, frame));
             }
         }
-        best.map(|(_, rgba)| rgba)
+        best.map(|(_, frame)| frame)
     }
 
     fn clear(&mut self) {
@@ -1013,7 +1023,9 @@ impl EncoderApp {
                     // and would otherwise be dropped by the gate below.
                     if self.selected_job == Some(id) {
                         if let Ok(preview) = &result {
-                            self.preview_cache.insert(seek_ms, preview.rgba.clone());
+                            self.preview_cache.insert(
+                                seek_ms, preview.width, preview.height, preview.rgba.clone(),
+                            );
                         }
                         if self.prefetch_inflight_ms == Some(seek_ms) {
                             self.prefetch_inflight_ms = None;
@@ -1750,10 +1762,10 @@ impl EncoderApp {
     fn step_preview_frame(&mut self, ctx: &egui::Context, delta: f64) {
         let target = (self.preview_seconds + delta).max(0.0);
         let target_ms = (target * 1000.0).round() as u64;
-        let cached = self.preview_cache.lookup(target_ms, 45).map(<[u8]>::to_vec);
-        if let Some(rgba) = cached {
+        let cached = self.preview_cache.lookup(target_ms, 45).cloned();
+        if let Some(frame) = cached {
             self.seek_preview_to(target);
-            self.paint_preview_rgba(ctx, &rgba, target);
+            self.paint_preview_frame(ctx, &frame, target);
             return;
         }
         // Miss: keep the current frame on screen; ensure_preview's async
@@ -1761,10 +1773,12 @@ impl EncoderApp {
         self.seek_preview_to(target);
     }
 
-    /// Paint a cached RGBA frame into the preview texture immediately.
-    fn paint_preview_rgba(&mut self, ctx: &egui::Context, rgba: &[u8], position: f64) {
+    /// Paint a cached frame into the preview texture immediately. Uses the
+    /// frame's own dimensions: cached thumbnails keep the source aspect
+    /// (scale=640:-2) and must not be painted as 640x360.
+    fn paint_preview_frame(&mut self, ctx: &egui::Context, frame: &CachedFrame, position: f64) {
         let image = egui::ColorImage::from_rgba_unmultiplied(
-            [preview_stream::WIDTH, preview_stream::HEIGHT], rgba,
+            [frame.width, frame.height], &frame.rgba,
         );
         if let Some(texture) = self.preview_texture.as_mut() {
             texture.set(image, egui::TextureOptions::LINEAR);
@@ -1929,6 +1943,7 @@ impl EncoderApp {
                 }
                 self.preview_cache.insert(
                     (frame.position * 1000.0).round() as u64,
+                    preview_stream::WIDTH, preview_stream::HEIGHT,
                     frame.rgba.clone(),
                 );
                 self.preview_seconds = frame.position;
@@ -4864,18 +4879,21 @@ mod tests {
     fn preview_frame_cache_is_bounded_and_finds_nearest() {
         let mut cache = PreviewFrameCache::new(3);
         for pos in [100, 200, 300, 400] {
-            cache.insert(pos, vec![pos as u8; 4]);
+            cache.insert(pos, 640, 360, vec![pos as u8; 4]);
         }
         // Cap 3: after inserting 400 the frame furthest from it (100) is evicted.
-        assert_eq!(cache.lookup(100, 10), None);
+        assert!(cache.lookup(100, 10).is_none());
         assert!(cache.lookup(200, 10).is_some());
-        // Nearest-within-tolerance selection.
-        cache.insert(500, vec![1; 4]);
-        assert_eq!(cache.lookup(480, 30), Some(&[1u8; 4][..]));
+        // Nearest-within-tolerance selection; frames keep their own size
+        // (thumbnail decodes are 640:-2, not always 640x360).
+        cache.insert(500, 640, 480, vec![1; 4]);
+        let hit = cache.lookup(480, 30).expect("nearest frame");
+        assert_eq!((hit.width, hit.height), (640, 480));
+        assert_eq!(hit.rgba, vec![1u8; 4]);
         // Outside tolerance misses.
-        assert_eq!(cache.lookup(900, 45), None);
+        assert!(cache.lookup(900, 45).is_none());
         cache.clear();
-        assert_eq!(cache.lookup(500, 1000), None);
+        assert!(cache.lookup(500, 1000).is_none());
     }
 
     #[test]
