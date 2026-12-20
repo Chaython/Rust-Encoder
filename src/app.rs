@@ -396,6 +396,34 @@ impl PreviewFrameCache {
     }
 }
 
+/// Per-column lit-coverage of a waveform image (0-255), averaged into
+/// `buckets` buckets for the timeline volume histogram. Dark background
+/// pixels do not count, so silence reads as ~0 and loud passages as ~255.
+fn waveform_volume_buckets(rgba: &[u8], width: usize, height: usize, buckets: usize) -> Vec<u8> {
+    if width == 0 || height == 0 || buckets == 0 || rgba.len() < width * height * 4 {
+        return Vec::new();
+    }
+    let mut cols = vec![0u16; width];
+    for y in 0..height {
+        let row = &rgba[y * width * 4..(y + 1) * width * 4];
+        for x in 0..width {
+            let px = &row[x * 4..x * 4 + 4];
+            let lum = (u32::from(px[0]) + u32::from(px[1]) + u32::from(px[2])) / 3;
+            if lum > 24 { cols[x] += 1; }
+        }
+    }
+    let per = width.div_ceil(buckets);
+    (0..buckets).map(|b| {
+        let s = b * per;
+        let e = (s + per).min(width);
+        if s >= e { return 0u8; }
+        let sum: u32 = cols[s..e].iter()
+            .map(|&c| (u32::from(c) * 255) / (height as u32))
+            .sum();
+        (sum / u32::try_from(e - s).unwrap_or(1)).min(255) as u8
+    }).collect()
+}
+
 pub struct EncoderApp {
     settings: Settings,
     clip_edits: Vec<(f64, f64)>,
@@ -474,6 +502,13 @@ pub struct EncoderApp {
     /// True while the user scrubs the timeline: late-arriving decodes paint
     /// live instead of being dropped as superseded.
     drag_scrubbing: bool,
+    /// Per-bucket loudness (0-255) of the decoded waveform, drawn as the
+    /// volume histogram inside the timeline strip.
+    waveform_volume: Option<Vec<u8>>,
+    /// Arrow-key seek hold: direction + press start; tap = one frame, hold
+    /// accelerates (video-player style). seek_hold_last paces the repeats.
+    seek_hold: Option<(i32, Instant)>,
+    seek_hold_last: Instant,
     current: Option<Running>,
     process_queue: bool,
     notice: String,
@@ -576,6 +611,9 @@ impl EncoderApp {
             preview_painted_ms: None,
             prefetch_inflight_ms: None,
             drag_scrubbing: false,
+            waveform_volume: None,
+            seek_hold: None,
+            seek_hold_last: Instant::now(),
             current: None,
             process_queue: false,
             notice: String::new(),
@@ -1668,6 +1706,8 @@ impl EncoderApp {
             self.prefetch_inflight_ms = None;
             self.preview_cache.clear();
             self.drag_scrubbing = false;
+            self.waveform_volume = None;
+            self.seek_hold = None;
         }
         let Some(id) = self.selected_job else { return; };
         let Some(job) = self.jobs.iter().find(|j| j.id == id) else { return; };
@@ -2069,6 +2109,9 @@ impl EncoderApp {
             self.waveform_texture = Some(ui.ctx().load_texture(
                 "selected-audio-waveform", image, egui::TextureOptions::LINEAR,
             ));
+            self.waveform_volume = Some(waveform_volume_buckets(
+                &waveform.rgba, waveform.width, waveform.height, 120,
+            ));
         }
         let viewer_width = ui.available_width().max(1.0);
         let viewer_height = (viewer_width * 0.5625).clamp(180.0, 440.0);
@@ -2141,6 +2184,38 @@ impl EncoderApp {
             // glyphs missing from every bundled font render as ◻.
             let fps = info.video_frame_rate.unwrap_or(30.0).max(1.0);
             let frame_step = 1.0 / fps;
+            // Arrow keys seek: tap = one frame; holding accelerates the seek
+            // (video-player style, up to ~16x). Skipped while a text/timecode
+            // widget owns the keyboard so editing keeps its cursor keys.
+            let widget_has_focus = ui.input(|i| i.focused);
+            let left_pressed = ui.input(|i| i.key_pressed(egui::Key::ArrowLeft));
+            let right_pressed = ui.input(|i| i.key_pressed(egui::Key::ArrowRight));
+            let arrows_down = ui.input(|i| {
+                i.keys_down.contains(&egui::Key::ArrowLeft)
+                    || i.keys_down.contains(&egui::Key::ArrowRight)
+            });
+            if widget_has_focus {
+                self.seek_hold = None;
+            } else if left_pressed || right_pressed {
+                // Fresh press: single-frame step, then start the hold.
+                let dir = if left_pressed { -1 } else { 1 };
+                self.step_preview_frame(ui.ctx(), dir as f64 * frame_step);
+                let now = Instant::now();
+                self.seek_hold = Some((dir, now));
+                self.seek_hold_last = now;
+            } else if let Some((held_dir, started)) = self.seek_hold {
+                if !arrows_down {
+                    self.seek_hold = None;
+                } else {
+                    // ~2x per 300 ms of hold, capped at 16x; repeat every
+                    // 90 ms so a quick tap stays a single frame.
+                    let mult = (started.elapsed().as_millis() as f64 / 300.0).exp2().min(16.0);
+                    if self.seek_hold_last.elapsed().as_millis() as f64 >= 90.0 {
+                        self.step_preview_frame(ui.ctx(), held_dir as f64 * frame_step * mult);
+                        self.seek_hold_last = Instant::now();
+                    }
+                }
+            }
             let duration = info.duration_sec;
             let bounds = duration.map(|total| clip_bounds.unwrap_or_else(||
                 preview_bounds(total, self.settings.start_seconds, self.settings.end_seconds)));
@@ -2360,13 +2435,29 @@ impl EncoderApp {
                     painter.rect_filled(rect, 4.0, ui.visuals().faint_bg_color);
                 }
                 // Volume histogram inside the timeline strip (Shutter-style):
-                // the decoded waveform stretches across the track so the
-                // range highlight and playhead marks sit on top of the audio
-                // picture instead of a separate panel.
-                if let Some(texture) = &self.waveform_texture {
-                    ui.put(rect, |ui: &mut egui::Ui| {
-                        ui.image((texture.id(), rect.size()))
-                    });
+                // per-bucket loudness bars across the track, with the range
+                // highlight and playhead marks painted on top. A stretched
+                // waveform texture reads as a solid blob at 24 px, so the
+                // measured coverage from waveform_volume_buckets is drawn
+                // as discrete bars instead.
+                if let Some(volume) = &self.waveform_volume {
+                    let buckets = volume.len().max(1);
+                    let bar_w = rect.width() / buckets as f32;
+                    let center_y = rect.center().y;
+                    let max_h = rect.height() - 4.0;
+                    let painter = ui.painter();
+                    for (i, &v) in volume.iter().enumerate() {
+                        if v == 0 { continue; }
+                        let h = (f32::from(v) / 255.0) * max_h;
+                        let x0 = rect.left() + i as f32 * bar_w;
+                        painter.rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(x0, center_y - h / 2.0),
+                                egui::pos2(x0 + bar_w - 0.5, center_y + h / 2.0),
+                            ),
+                            0.0, shutter_theme::THEME_COLOR,
+                        );
+                    }
                 }
                 let painter = ui.painter();
                 let x_at = |seconds: f64| rect.left() + (seconds / duration).clamp(0.0, 1.0) as f32 * rect.width();
@@ -4921,6 +5012,26 @@ mod tests {
         assert_eq!(app.jobs[1].options.preset, Preset::Flac);
         assert_eq!(app.jobs[2].options.preset, Preset::H264);
         assert_eq!(app.jobs[3].options.preset, Preset::H264);
+    }
+
+    #[test]
+    fn waveform_volume_buckets_measure_lit_coverage() {
+        // 4x2 image, 2 buckets: left half fully lit, right half dark.
+        let mut rgba = vec![0u8; 4 * 2 * 4];
+        for y in 0..2 {
+            for x in 0..2 {
+                for ch in 0..3 {
+                    rgba[(y * 4 + x) * 4 + ch] = 200;
+                }
+            }
+        }
+        let buckets = waveform_volume_buckets(&rgba, 4, 2, 2);
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0], 255);
+        assert_eq!(buckets[1], 0);
+        // Degenerate inputs stay safe.
+        assert!(waveform_volume_buckets(&[], 0, 0, 2).is_empty());
+        assert!(waveform_volume_buckets(&rgba, 4, 2, 0).is_empty());
     }
 
     #[test]
