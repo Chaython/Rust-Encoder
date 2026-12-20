@@ -954,8 +954,19 @@ impl EncoderApp {
                                     self.preview_error = None;
                                 }
                                 Err(message) => {
-                                    self.preview_texture = None;
-                                    self.preview_error = Some(message);
+                                    // Hold the last successfully decoded frame:
+                                    // a decode failure at (or near) the end of
+                                    // the file must not collapse the viewer.
+                                    // Only surface the error when no frame
+                                    // exists at all.
+                                    if self.preview_texture.is_some()
+                                        || self.preview_pixels.is_some()
+                                    {
+                                        self.preview_error = None;
+                                    } else {
+                                        self.preview_texture = None;
+                                        self.preview_error = Some(message);
+                                    }
                                 }
                             }
                         } else {
@@ -1574,6 +1585,11 @@ impl EncoderApp {
         // error, cleared the texture and collapsed the viewer.
         if info.video_codec.is_none() || self.native_video.is_some() || self.native_audio.is_some()
             || self.native_paused_job == self.selected_job { return; }
+        // Snap end-of-file requests back onto the last decodable frame before
+        // computing the seek key, so the request and the PreviewReady match
+        // below use the same value.
+        self.preview_requested_seconds =
+            Self::clamp_preview_seconds(self.preview_requested_seconds, info.duration_sec);
         let seek_ms = (self.preview_requested_seconds.max(0.0) * 1000.0).round() as u64;
         if self.preview_loading || self.preview_for == Some((id, seek_ms)) { return; }
         self.preview_for = Some((id, seek_ms));
@@ -1617,6 +1633,22 @@ impl EncoderApp {
         self.preview_seconds = seconds;
         self.stop_native_video();
         self.preview_playing = false;
+    }
+
+    /// Clamp a requested preview position into the decodable range of the file.
+    /// Decoding exactly at (or past) the end fails in FFmpeg, which used to
+    /// collapse the viewer with 'could not decode preview' at the end of the
+    /// file; snapping just before the end shows the final frame instead.
+    /// Requests inside the range are never moved; unknown durations are passed
+    /// through unchanged.
+    fn clamp_preview_seconds(requested: f64, duration: Option<f64>) -> f64 {
+        let requested = requested.max(0.0);
+        let Some(duration) = duration.filter(|d| d.is_finite() && *d > 0.0) else {
+            return requested;
+        };
+        // ~2 frames at 24 fps: close enough to the end to show the final
+        // frame, far enough back that the decoder still produces one.
+        requested.min((duration - 0.05).max(0.0))
     }
 
     /// Mute toggle for the transport's volume button: stash the current
@@ -4668,6 +4700,18 @@ mod tests {
         assert_eq!(app.jobs[1].options.preset, Preset::Flac);
         assert_eq!(app.jobs[2].options.preset, Preset::H264);
         assert_eq!(app.jobs[3].options.preset, Preset::H264);
+    }
+
+    #[test]
+    fn preview_seek_clamps_into_decodable_range() {
+        // End-of-file requests snap onto the last decodable frame; interior
+        // requests are never moved; unknown durations pass through unchanged.
+        assert!((EncoderApp::clamp_preview_seconds(10.0, Some(10.0)) - 9.95).abs() < 1e-9);
+        assert_eq!(EncoderApp::clamp_preview_seconds(9.5, Some(10.0)), 9.5);
+        assert_eq!(EncoderApp::clamp_preview_seconds(12.0, None), 12.0);
+        assert_eq!(EncoderApp::clamp_preview_seconds(f64::NAN, Some(10.0)), 0.0);
+        assert_eq!(EncoderApp::clamp_preview_seconds(-1.0, Some(10.0)), 0.0);
+        assert_eq!(EncoderApp::clamp_preview_seconds(0.03, Some(0.05)), 0.0);
     }
 
     #[test]
