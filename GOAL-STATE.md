@@ -194,7 +194,14 @@ more containers MXF/AVI/TS for rewrap, GPU capability matrix, two-pass AV1, ...)
   try_wait reaping, Drop->stop, sink-before-stream drop order, exhaustive validation).
   No stray processes. No new bugs found.
 
-## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)
+- Round 8: EVIDENCE PASS — local master == origin/parity-december-20261220
+  (ba32ee4) verified; fresh full suite 200/0/1 green on final tree; working tree
+  clean (VISUAL_PARITY_CHECKLIST intentionally untracked); docs scan: only the 4
+  recorded deliberate visual deferrals, no open TODOs. cua provider now times out
+  even on read-only listApps (60s) — the round-7 pending consent card may be
+  wedging the UIA provider; user may need to dismiss it.
+
+## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)
 goal-2e9c38f6 COMPLETE 2026-12-20: 187/0/1 tests, .enc import, visual identity
 user-confirmed (chrome, layout, pause fix 0c55405, idle preview a8b19e7, BMP pipes
 204e485). Full detail in git history and earlier session logs.
