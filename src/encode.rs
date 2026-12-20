@@ -241,20 +241,22 @@ pub fn validate_options(options: &EncodeOptions) -> Result<(), String> {
         if lut.as_os_str().is_empty() { return Err("LUT path is empty".into()); }
     }
     if options.hdr_to_sdr && options.convert_color_space != 0 {
-        return Err("Choose either HDR→SDR tone mapping or a color space conversion, not both".into());
+        // Error text is shown in the GUI notice bar, so it sticks to glyphs
+        // covered by the bundled font chain (no U+2192 arrow: tofu).
+        return Err("Choose either HDR-to-SDR tone mapping or a color space conversion, not both".into());
     }
     if options.hdr_to_sdr {
         if !options.preset.video() {
-            return Err("HDR→SDR tone mapping requires a video encoding function".into());
+            return Err("HDR-to-SDR tone mapping requires a video encoding function".into());
         }
         if matches!(options.color_signal, ColorSignal::Bt2020Pq | ColorSignal::Bt2020Hlg) {
-            return Err("HDR→SDR outputs SDR; remove the HDR color signal tags".into());
+            return Err("HDR-to-SDR outputs SDR; remove the HDR color signal tags".into());
         }
         // Refuse tone mapping a stream already known to be SDR.
         let transfer = options.source_color_transfer.trim().to_ascii_lowercase();
         if matches!(transfer.as_str(),
             "bt709" | "gamma22" | "gamma28" | "smpte170m" | "bt601-6-625" | "bt601-6-525") {
-            return Err("This video's transfer characteristics are SDR; HDR→SDR needs an HDR source".into());
+            return Err("This video's transfer characteristics are SDR; HDR-to-SDR needs an HDR source".into());
         }
     }
     if options.convert_color_space != 0 {
@@ -1845,7 +1847,10 @@ fn tag(preset: Preset) -> &'static str {
         Preset::Dvd => "dvd", Preset::Xavc => "xavc", Preset::XavcLongGop => "xavc_long_gop",
         Preset::Rewrap => "rewrap", Preset::Conform => "conform",
         Preset::ReplaceAudio => "replace_audio",
-        Preset::RemuxMkv => "rewrap", Preset::RemuxMp4 => "rewrap_mp4",
+        // The legacy MKV remux keeps its own tag: the generalized Rewrap
+        // above already claims "rewrap", and both presets write .mkv output,
+        // so sharing the tag would collide on '{stem}_rewrap.mkv'.
+        Preset::RemuxMkv => "rewrap_mkv", Preset::RemuxMp4 => "rewrap_mp4",
         Preset::RemuxMov => "rewrap_mov",
         Preset::VideoOnly => "video", Preset::PngStill => "still",
         Preset::JpegStill => "still", Preset::BlackDetect => "black_report",
@@ -2604,6 +2609,28 @@ mod tests {
         let path = output_path(&tmp.join("sample.mp4"), &o).unwrap();
         assert_ne!(path, tmp.join("sample.mp4"));
         assert_eq!(path.extension().and_then(|x| x.to_str()), Some("mp4"));
+    }
+    #[test]
+    fn rewrap_and_legacy_mkv_rewrap_never_share_an_output_name() {
+        // Preset::Rewrap (the generalized Shutter function) and the legacy
+        // Preset::RemuxMkv both write Matroska; their output tags must stay
+        // distinct so two jobs on one input cannot overwrite each other.
+        let dir = std::env::temp_dir().join(format!(
+            "rust-encoder-rewrap-tags-{}-{:?}", std::process::id(), std::thread::current().id()));
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("source.mkv");
+        fs::write(&input, b"input").unwrap();
+        let mut rewrap = options(Preset::Rewrap);
+        rewrap.output_dir = Some(dir.clone());
+        let mut remux = options(Preset::RemuxMkv);
+        remux.output_dir = Some(dir.clone());
+        let rewrap_path = output_path(&input, &rewrap).unwrap();
+        let remux_path = output_path(&input, &remux).unwrap();
+        assert_ne!(rewrap_path, remux_path);
+        assert!(rewrap_path.to_string_lossy().ends_with("_rewrap.mkv"));
+        assert!(remux_path.to_string_lossy().ends_with("_rewrap_mkv.mkv"));
+        let _ = fs::remove_file(&input);
+        let _ = fs::remove_dir_all(&dir);
     }
     #[test]
     fn dropping_reservation_cleans_partial_without_touching_final_output() {

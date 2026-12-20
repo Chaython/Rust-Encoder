@@ -170,6 +170,43 @@ fn drift_label(drift: &Result<Option<f64>, String>) -> String {
     }
 }
 
+/// One "Label : value" row of the right-pane media information view, echoing
+/// the field rows of Shutter's MediaInfo report. The label uses weak text so
+/// it stays readable in both themes; the value uses the default foreground.
+fn media_info_row(ui: &mut egui::Ui, label: &str, value: impl std::fmt::Display) {
+    ui.horizontal(|ui| {
+        ui.weak(format!("{label}:"));
+        ui.label(value.to_string());
+    });
+}
+
+/// Format a probed duration as H:MM:SS.tenths for the media information view.
+fn format_duration_hms(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 { return "unknown".into(); }
+    let tenths = (seconds * 10.0).round() as i64;
+    format!("{}:{:02}:{:02}.{}",
+        tenths / 36000, (tenths / 600) % 60, (tenths / 10) % 60, tenths % 10)
+}
+
+/// Format a probed frame rate without trailing zeros (29.97, not 29.970).
+fn format_frame_rate(rate: f64) -> String {
+    if !rate.is_finite() || rate <= 0.0 { return "unknown".into(); }
+    let text = format!("{:.3}", rate);
+    let text = text.trim_end_matches('0');
+    let text = text.trim_end_matches('.');
+    format!("{text} fps")
+}
+
+/// Shutter/MediaInfo-style layout name for common audio channel counts.
+fn channel_layout_label(channels: u32) -> String {
+    let layout = match channels {
+        1 => "mono", 2 => "stereo", 4 => "quad", 6 => "5.1", 8 => "7.1",
+        _ => "",
+    };
+    if layout.is_empty() { format!("{channels} channels") }
+    else { format!("{channels} channels ({layout})") }
+}
+
 /// Common media extensions a watch folder may queue.
 fn is_watchable_media(name: &str) -> bool {
     const MEDIA: &[&str] = &[
@@ -343,6 +380,9 @@ pub struct EncoderApp {
     pre_mute_volume: f32,
     /// Loop the marked range: embedded playback restarts at the In point.
     preview_loop: bool,
+    /// Right-pane view: false shows the encoding settings cards, true shows
+    /// the selected file's media information (Shutter Information parity).
+    right_pane_media_info: bool,
     /// Edit buffers for the transport's two HH:MM:SS:FF timecode boxes.
     transport_pos_tc: String,
     transport_out_tc: String,
@@ -444,6 +484,7 @@ impl EncoderApp {
             native_volume: 0.8,
             pre_mute_volume: 0.8,
             preview_loop: false,
+            right_pane_media_info: false,
             transport_pos_tc: "00:00:00:00".into(),
             transport_out_tc: "00:00:00:00".into(),
             loop_restart_at: None,
@@ -1853,8 +1894,11 @@ impl EncoderApp {
                     }
                 }
                 let muted = self.native_volume <= 0.0;
+                // The speaker emojis (U+1F507/U+1F50A) are missing from every
+                // bundled font and rendered as boxes; ♪ (U+266A, emoji-icon
+                // font) and ✖ (U+2716, NotoEmoji + emoji-icon font) are covered.
                 if ui.add(egui::Button::new(
-                    egui::RichText::new(if muted { "🔇" } else { "🔊" }).size(13.0))
+                    egui::RichText::new(if muted { "✖" } else { "♪" }).size(13.0))
                     .min_size(icon_size)
                 ).on_hover_text(if muted { "Unmute" } else { "Mute" }).clicked() {
                     self.toggle_transport_mute();
@@ -2122,7 +2166,7 @@ impl EncoderApp {
                 ui.horizontal_wrapped(|ui| {
                     let has_marked_range = self.settings.end_seconds > self.settings.start_seconds;
                     if ui.add_enabled(has_marked_range,
-                        egui::Button::new("＋ Queue selected cut")).on_hover_text(
+                        egui::Button::new("+ Queue selected cut")).on_hover_text(
                         "Export the marked range as a separate file; skip the original full-length queued export"
                     ).clicked() {
                         if let Err(error) = self.queue_clip_ranges(&[(start, end)]) {
@@ -2144,7 +2188,7 @@ impl EncoderApp {
                 ui.horizontal_wrapped(|ui| {
                     let has_marked_range = end - start >= 0.001;
                     if ui.add_enabled(has_marked_range,
-                        egui::Button::new("＋ Add clip to EDL")).on_hover_text(
+                        egui::Button::new("+ Add clip to EDL")).on_hover_text(
                         "Add the marked range to the edit list for one merged export"
                     ).clicked() {
                         self.clip_edits.push((start, end));
@@ -2155,7 +2199,7 @@ impl EncoderApp {
                     let merge_ready = !self.clip_edits.is_empty()
                         && (self.settings.preset.video() || self.settings.preset.audio_only());
                     if ui.add_enabled(merge_ready,
-                        egui::Button::new("⧉ Export EDL as one file")).on_hover_text(
+                        egui::Button::new("Export EDL as one file")).on_hover_text(
                         "Concatenate every listed clip into one re-encoded output"
                     ).clicked() {
                         let ranges = self.clip_edits.clone();
@@ -2433,6 +2477,27 @@ impl EncoderApp {
     }
 
     fn options_ui(&mut self, ui: &mut egui::Ui) {
+        // Shutter-style view switch at the top of the right pane: the
+        // encoding settings cards, or the Information/MediaInfo details of
+        // the selected file (General / Video / Audio / subtitles).
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::selectable(!self.right_pane_media_info, "Encoding settings"))
+                .on_hover_text("Show the encoding function cards for the current preset")
+                .clicked()
+            {
+                self.right_pane_media_info = false;
+            }
+            if ui.add(egui::Button::selectable(self.right_pane_media_info, "Media info"))
+                .on_hover_text("Show the General/Video/Audio details probed for the selected file")
+                .clicked()
+            {
+                self.right_pane_media_info = true;
+            }
+        });
+        if self.right_pane_media_info {
+            self.media_info_ui(ui);
+            return;
+        }
         let mut changed = false;
         ui.heading("Encoding settings");
 
@@ -2918,7 +2983,7 @@ impl EncoderApp {
                             }
                         });
                     if self.settings.hdr_to_sdr && self.settings.convert_color_space != 0 {
-                        ui.small("Choose either HDR→SDR tone mapping or a conversion.");
+                        ui.small("Choose either HDR-to-SDR tone mapping or a conversion.");
                     }
                     let hdr10_ready = self.settings.preset == Preset::H265
                         && self.settings.hardware_encoder == HardwareEncoder::Software
@@ -3380,6 +3445,134 @@ impl EncoderApp {
         if changed {
             self.mark_settings_changed();
         }
+    }
+
+    /// Right-pane media information view (parity with Shutter's Information
+    /// window): General / Video / Audio / subtitle details of the selected
+    /// file. Everything shown comes from the MediaInfo FFprobe already
+    /// reported for the job — this view never re-probes the file.
+    fn media_info_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Media information");
+        let Some(job) = self.jobs.iter().find(|j| Some(j.id) == self.selected_job) else {
+            // Shutter centres "No file in the list" in its Information panel.
+            ui.add_space(18.0);
+            ui.label(egui::RichText::new("No file in the list")
+                .color(shutter_theme::C120).strong().size(15.0));
+            ui.add_space(6.0);
+            ui.small("Select a queued file to see the details FFprobe reports for it.");
+            return;
+        };
+        let file_name = job.input.file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| job.input.display().to_string());
+        ui.small(file_name);
+        let Some(info) = job.media.as_ref() else {
+            ui.add_space(12.0);
+            ui.small(match job.status {
+                JobState::Analyzing => "Probing the file with FFprobe…",
+                _ => "No media details for this job yet; they appear once FFprobe finishes.",
+            });
+            return;
+        };
+
+        egui::CollapsingHeader::new(egui::RichText::new("General").color(shutter_theme::EBEBF0))
+            .default_open(true)
+            .show_background(true)
+            .show(ui, |ui| {
+                shutter_theme::section_body(ui, |ui| {
+                    media_info_row(ui, "Duration",
+                        info.duration_sec.map(format_duration_hms)
+                            .unwrap_or_else(|| "unknown".into()));
+                    if let Some(extension) = job.input.extension().and_then(|e| e.to_str()) {
+                        media_info_row(ui, "Container", format!(".{extension} (from file name)"));
+                    }
+                    let video = info.video_tracks.first().map(|track| {
+                        let mut text = track.codec.to_uppercase();
+                        if let (Some(width), Some(height)) = (info.width, info.height) {
+                            text.push_str(&format!(" {width}×{height}"));
+                        }
+                        text
+                    });
+                    media_info_row(ui, "Video", video.unwrap_or_else(|| "none".into()));
+                    let audio = info.audio_tracks.first().map(|track| {
+                        let mut text = track.codec.to_uppercase();
+                        if let Some(channels) = track.channels {
+                            text.push_str(&format!(" {}", channel_layout_label(channels)));
+                        }
+                        text
+                    });
+                    media_info_row(ui, "Audio", audio.unwrap_or_else(|| "none".into()));
+                    media_info_row(ui, "Streams", format!(
+                        "{} video · {} audio · {} subtitle",
+                        info.video_tracks.len(), info.audio_tracks.len(), info.subtitle_tracks.len()));
+                });
+            });
+
+        egui::CollapsingHeader::new(egui::RichText::new("Video").color(shutter_theme::EBEBF0))
+            .default_open(true)
+            .show_background(true)
+            .show(ui, |ui| {
+                shutter_theme::section_body(ui, |ui| {
+                    if info.video_tracks.is_empty() {
+                        ui.small("No video stream.");
+                        return;
+                    }
+                    if let (Some(width), Some(height)) = (info.width, info.height) {
+                        media_info_row(ui, "Resolution", format!("{width} × {height}"));
+                    }
+                    if let Some(rate) = info.video_frame_rate {
+                        media_info_row(ui, "Frame rate", format_frame_rate(rate));
+                    }
+                    for (index, track) in info.video_tracks.iter().enumerate() {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(track.description(index)).strong());
+                        let mut tags: Vec<&str> = Vec::new();
+                        if let Some(primaries) = &track.color_primaries { tags.push(primaries); }
+                        if let Some(transfer) = &track.color_transfer { tags.push(transfer); }
+                        if let Some(matrix) = &track.color_matrix { tags.push(matrix); }
+                        if !tags.is_empty() {
+                            media_info_row(ui, "Color tags", tags.join(" / "));
+                        }
+                    }
+                });
+            });
+
+        egui::CollapsingHeader::new(egui::RichText::new("Audio").color(shutter_theme::EBEBF0))
+            .default_open(true)
+            .show_background(true)
+            .show(ui, |ui| {
+                shutter_theme::section_body(ui, |ui| {
+                    if info.audio_tracks.is_empty() {
+                        ui.small("No audio stream.");
+                        return;
+                    }
+                    for (index, track) in info.audio_tracks.iter().enumerate() {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(track.description(index)).strong());
+                        if let Some(channels) = track.channels {
+                            media_info_row(ui, "Channels", channel_layout_label(channels));
+                        }
+                    }
+                });
+            });
+
+        egui::CollapsingHeader::new(egui::RichText::new("Subtitles / text").color(shutter_theme::EBEBF0))
+            .default_open(true)
+            .show_background(true)
+            .show(ui, |ui| {
+                shutter_theme::section_body(ui, |ui| {
+                    if info.subtitle_tracks.is_empty() {
+                        ui.small("No subtitle streams.");
+                        return;
+                    }
+                    for (index, track) in info.subtitle_tracks.iter().enumerate() {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(track.description(index)).strong());
+                    }
+                });
+            });
+        ui.add_space(6.0);
+        ui.small("Details come from the FFprobe report already collected for this file.");
     }
 
     fn footer_ui(&mut self, ui: &mut egui::Ui) {
@@ -4386,6 +4579,48 @@ mod tests {
             app.left_column_ui(ui);
             app.footer_ui(ui);
         });
+        // The right pane's media information view renders in its empty,
+        // unprobed and probed states without a native window.
+        egui::__run_test_ui(|ui| {
+            let mut app = EncoderApp::new();
+            app.settings = Settings::default();
+            app.right_pane_media_info = true;
+            app.options_ui(ui);
+            let mut job = dummy_job(1, JobState::Queued, Preset::H264);
+            job.media = Some(MediaInfo {
+                duration_sec: Some(61.5),
+                video_codec: Some("h264".into()),
+                width: Some(1920),
+                height: Some(1080),
+                audio_codec: Some("aac".into()),
+                audio_channels: Some(2),
+                video_frame_rate: Some(30000.0 / 1001.0),
+                video_tracks: vec![media::MediaTrack {
+                    codec: "h264".into(),
+                    language: None,
+                    title: None,
+                    channels: None,
+                    color_primaries: Some("bt709".into()),
+                    color_transfer: None,
+                    color_matrix: None,
+                    width: Some(1920),
+                }],
+                audio_tracks: vec![media::MediaTrack {
+                    codec: "aac".into(),
+                    language: Some("eng".into()),
+                    title: None,
+                    channels: Some(2),
+                    color_primaries: None,
+                    color_transfer: None,
+                    color_matrix: None,
+                    width: None,
+                }],
+                subtitle_tracks: Vec::new(),
+            });
+            app.jobs.push(job);
+            app.selected_job = Some(1);
+            app.options_ui(ui);
+        });
     }
 
     #[test]
@@ -4410,6 +4645,19 @@ mod tests {
         assert_eq!(preview_bounds(10.0, 5.0, 0.0), (5.0, 10.0));
         assert_eq!(preview_bounds(10.0, 11.0, 0.0), (0.0, 10.0));
         assert_eq!(preview_bounds(0.0, 2.0, 7.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn media_information_formatting_is_stable() {
+        assert_eq!(format_duration_hms(3723.4), "1:02:03.4");
+        assert_eq!(format_duration_hms(0.0), "0:00:00.0");
+        assert_eq!(format_duration_hms(f64::NAN), "unknown");
+        assert_eq!(format_frame_rate(30.0), "30 fps");
+        assert_eq!(format_frame_rate(30000.0 / 1001.0), "29.97 fps");
+        assert_eq!(format_frame_rate(0.0), "unknown");
+        assert_eq!(channel_layout_label(2), "2 channels (stereo)");
+        assert_eq!(channel_layout_label(6), "6 channels (5.1)");
+        assert_eq!(channel_layout_label(3), "3 channels");
     }
 
     #[test]
