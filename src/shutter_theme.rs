@@ -292,6 +292,56 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// Hand a press to Windows' native window resize: the standard trick for
+/// borderless windows. Sending WM_NCLBUTTONDOWN with an HT* hit-test code
+/// lets DefWindowProc run its modal resize loop — correct cursors, min-size
+/// enforcement from WM_GETMINMAXINFO, and (unlike egui's size-only viewport
+/// commands) the ability to move the window origin, which is what left and
+/// top edge drags need. `ht_code` is an HTTOPLEFT-style constant.
+pub fn native_resize_begin(window_title: &str, ht_code: i32) -> bool {
+    #[cfg(windows)]
+    {
+        let title: Vec<u16> =
+            window_title.encode_utf16().chain(std::iter::once(0)).collect();
+        let hwnd = unsafe { find_window_w(std::ptr::null(), title.as_ptr()) };
+        if hwnd.is_null() { return false; }
+        let mut point = POINT { x: 0, y: 0 };
+        if unsafe { get_cursor_pos(&mut point as *mut POINT) } == 0 { return false; }
+        // WM_NCLBUTTONDOWN = 0x00A1; lParam = MAKELPARAM(screen_x, screen_y).
+        let lparam = ((point.y as isize) << 16) | ((point.x as isize) & 0xFFFF);
+        unsafe {
+            release_capture();
+            send_message_w(hwnd, 0x00A1, ht_code as usize, lparam);
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window_title, ht_code);
+        false
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct POINT { x: i32, y: i32 }
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    #[link_name = "ReleaseCapture"]
+    fn release_capture() -> i32;
+    #[link_name = "SendMessageW"]
+    fn send_message_w(
+        hwnd: *mut std::ffi::c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize;
+    #[link_name = "GetCursorPos"]
+    fn get_cursor_pos(point: *mut POINT) -> i32;
+}
+
 // ---------------------------------------------------------------------------
 // Palette (exact Shutter colors)
 // ---------------------------------------------------------------------------
