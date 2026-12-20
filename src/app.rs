@@ -4739,12 +4739,23 @@ mod tests {
         // requiring a click — the GUI run exposed that restore left the
         // preview pane empty.
         assert_eq!(app.selected_job, Some(1));
-        // Probe events route through the normal queue flow: the analyzing
-        // job queues up, the failed one stays failed until retried.
+        // Probe events route through the normal queue flow: the failed one
+        // stays failed until retried. The restore above also spawned a real
+        // re-probe worker for job 1 (its dummy file does not exist), so
+        // whether job 1 ends Queued (the synthetic Ok below wins) or Failed
+        // (the worker's Err wins) depends on thread scheduling — the Ubuntu
+        // CI runner's loaded VM let the worker win while quiet machines did
+        // not. Either outcome proves the probe routing; the deterministic
+        // Ok→Queued check below uses job 3, which no worker races.
+        app.jobs.push(dummy_job(3, JobState::Analyzing, Preset::H264));
         let _ = app.sender.send(Event::Probed { id: 1,
+            result: Ok(MediaInfo::default()) });
+        let _ = app.sender.send(Event::Probed { id: 3,
             result: Ok(MediaInfo::default()) });
         app.poll_events();
         assert!(matches!(app.jobs.iter().find(|j| j.id == 1).map(|j| &j.status),
+            Some(JobState::Queued) | Some(JobState::Failed(_))));
+        assert!(matches!(app.jobs.iter().find(|j| j.id == 3).map(|j| &j.status),
             Some(JobState::Queued)));
         assert!(matches!(app.jobs.iter().find(|j| j.id == 2).map(|j| &j.status),
             Some(JobState::Failed(_))));
