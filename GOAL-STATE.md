@@ -184,7 +184,17 @@ more containers MXF/AVI/TS for rewrap, GPU capability matrix, two-pass AV1, ...)
   (needs UIA consent / user eyes), but the decode->cache->paint pipeline is
   verified end-to-end at process level.
 
-## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)
+- Round 7: cua UIA verification BLOCKED on consent — findApps works (exe path),
+  getApp times out pending the user-approval card (user away; only the user may
+  answer DSH approval cards). A pending consent card may be on the user's screen;
+  approve it to enable UIA frame-step verification, or dismiss it. Reported not-done
+  per skill. Fallback: audio_preview.rs full review — SOUND (non-blocking CPAL
+  callback w/ underrun silence, 3-block prebuffer + short-clip play fallback,
+  playhead from emitted samples only, bounded FIFO + send_timeout backpressure,
+  try_wait reaping, Drop->stop, sink-before-stream drop order, exhaustive validation).
+  No stray processes. No new bugs found.
+
+## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)
 goal-2e9c38f6 COMPLETE 2026-12-20: 187/0/1 tests, .enc import, visual identity
 user-confirmed (chrome, layout, pause fix 0c55405, idle preview a8b19e7, BMP pipes
 204e485). Full detail in git history and earlier session logs.
