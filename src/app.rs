@@ -339,6 +339,52 @@ fn validate_media_tracks_in_job(options: &EncodeOptions, info: &MediaInfo) -> Re
     validate_audio_tracks_in_job(options, info.audio_tracks.len())
 }
 
+/// Bounded cache of decoded preview frames (source position in ms -> RGBA),
+/// so frame stepping paints instantly from memory instead of cold-spawning
+/// FFmpeg for every step. Eviction drops the frame furthest from the most
+/// recent position; the cap bounds memory (preview frames are small).
+#[derive(Default)]
+struct PreviewFrameCache {
+    frames: std::collections::BTreeMap<u64, Vec<u8>>,
+    cap: usize,
+    last: Option<u64>,
+}
+
+impl PreviewFrameCache {
+    fn new(cap: usize) -> Self {
+        Self { frames: std::collections::BTreeMap::new(), cap, last: None }
+    }
+
+    fn insert(&mut self, position_ms: u64, rgba: Vec<u8>) {
+        self.last = Some(position_ms);
+        self.frames.insert(position_ms, rgba);
+        while self.frames.len() > self.cap {
+            let Some(last) = self.last else { break };
+            let Some(&furthest) = self.frames.keys().max_by_key(|k| k.abs_diff(last)) else { break };
+            self.frames.remove(&furthest);
+        }
+    }
+
+    /// Nearest cached frame within `tolerance_ms` of the requested position.
+    fn lookup(&self, position_ms: u64, tolerance_ms: u64) -> Option<&[u8]> {
+        let mut best: Option<(u64, &[u8])> = None;
+        for (key, rgba) in &self.frames {
+            let distance = key.abs_diff(position_ms);
+            if distance <= tolerance_ms
+                && best.map_or(true, |(best_distance, _)| distance < best_distance)
+            {
+                best = Some((*key, rgba));
+            }
+        }
+        best.map(|(_, rgba)| rgba)
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.last = None;
+    }
+}
+
 pub struct EncoderApp {
     settings: Settings,
     clip_edits: Vec<(f64, f64)>,
@@ -405,6 +451,15 @@ pub struct EncoderApp {
     preview_texture: Option<egui::TextureHandle>,
     preview_pixels: Option<media::Thumbnail>,
     preview_error: Option<String>,
+    /// Bounded cache of recently decoded preview frames (position ms -> RGBA)
+    /// so frame stepping paints instantly; filled from native-playback frames
+    /// and thumbnail results (including superseded/prefetch ones).
+    preview_cache: PreviewFrameCache,
+    /// Position (ms) currently painted; ensure_preview skips a redundant
+    /// re-decode when the request matches it and a frame exists.
+    preview_painted_ms: Option<u64>,
+    /// Outstanding neighbour-frame prefetch (prevents duplicates).
+    prefetch_inflight_ms: Option<u64>,
     current: Option<Running>,
     process_queue: bool,
     notice: String,
@@ -503,6 +558,9 @@ impl EncoderApp {
             preview_texture: None,
             preview_pixels: None,
             preview_error: None,
+            preview_cache: PreviewFrameCache::new(48),
+            preview_painted_ms: None,
+            prefetch_inflight_ms: None,
             current: None,
             process_queue: false,
             notice: String::new(),
@@ -944,14 +1002,28 @@ impl EncoderApp {
                     }
                 }
                 Event::PreviewReady { id, seek_ms, result } => {
+                    // Any successful decode for the current job feeds the
+                    // instant-step cache — including prefetch results, which
+                    // arrive with a seek_ms that matches no pending request
+                    // and would otherwise be dropped by the gate below.
+                    if self.selected_job == Some(id) {
+                        if let Ok(preview) = &result {
+                            self.preview_cache.insert(seek_ms, preview.rgba.clone());
+                        }
+                        if self.prefetch_inflight_ms == Some(seek_ms) {
+                            self.prefetch_inflight_ms = None;
+                        }
+                    }
                     if self.preview_for == Some((id, seek_ms)) {
                         self.preview_loading = false;
                         let requested_ms = (self.preview_requested_seconds.max(0.0) * 1000.0).round() as u64;
                         if self.selected_job == Some(id) && requested_ms == seek_ms {
                             match result {
                                 Ok(preview) => {
+                                    self.preview_painted_ms = Some(seek_ms);
                                     self.preview_pixels = Some(preview);
                                     self.preview_error = None;
+                                    self.maybe_prefetch_next_frame(seek_ms);
                                 }
                                 Err(message) => {
                                     // Hold the last successfully decoded frame:
@@ -970,8 +1042,9 @@ impl EncoderApp {
                                 }
                             }
                         } else {
-                            // A new seek superseded the request while FFmpeg was decoding.
-                            // Let ensure_preview send the latest request next frame.
+                            // A new seek superseded the request while FFmpeg was
+                            // decoding. Let ensure_preview send the latest request
+                            // next frame. (The result was already cached above.)
                             self.preview_for = None;
                         }
                     }
@@ -1561,6 +1634,9 @@ impl EncoderApp {
             self.waveform_tracks = 0;
             self.av_drift_for = None;
             self.av_drift = None;
+            self.preview_painted_ms = None;
+            self.prefetch_inflight_ms = None;
+            self.preview_cache.clear();
         }
         let Some(id) = self.selected_job else { return; };
         let Some(job) = self.jobs.iter().find(|j| j.id == id) else { return; };
@@ -1592,6 +1668,13 @@ impl EncoderApp {
             Self::clamp_preview_seconds(self.preview_requested_seconds, info.duration_sec);
         let seek_ms = (self.preview_requested_seconds.max(0.0) * 1000.0).round() as u64;
         if self.preview_loading || self.preview_for == Some((id, seek_ms)) { return; }
+        // This position is already painted (cache hit or recent decode):
+        // do not cold-spawn FFmpeg for the same position again.
+        if self.preview_painted_ms == Some(seek_ms)
+            && (self.preview_texture.is_some() || self.preview_pixels.is_some())
+        {
+            return;
+        }
         self.preview_for = Some((id, seek_ms));
         self.preview_loading = true;
         self.preview_error = None;
@@ -1633,6 +1716,10 @@ impl EncoderApp {
         self.preview_seconds = seconds;
         self.stop_native_video();
         self.preview_playing = false;
+        // A fresh position invalidates the painted-position marker and any
+        // outstanding prefetch intent (its result still lands in the cache).
+        self.preview_painted_ms = None;
+        self.prefetch_inflight_ms = None;
     }
 
     /// Clamp a requested preview position into the decodable range of the file.
@@ -1649,6 +1736,66 @@ impl EncoderApp {
         // ~2 frames at 24 fps: close enough to the end to show the final
         // frame, far enough back that the decoder still produces one.
         requested.min((duration - 0.05).max(0.0))
+    }
+
+    /// Frame stepping with an instant-paint path: when the target position is
+    /// inside the bounded preview cache, paint it directly instead of waiting
+    /// for a cold FFmpeg decode. On a miss the current frame stays visible
+    /// while the existing async path decodes the target.
+    fn step_preview_frame(&mut self, ctx: &egui::Context, delta: f64) {
+        let target = (self.preview_seconds + delta).max(0.0);
+        let target_ms = (target * 1000.0).round() as u64;
+        let cached = self.preview_cache.lookup(target_ms, 45).map(<[u8]>::to_vec);
+        if let Some(rgba) = cached {
+            self.seek_preview_to(target);
+            self.paint_preview_rgba(ctx, &rgba, target);
+            return;
+        }
+        // Miss: keep the current frame on screen; ensure_preview's async
+        // decode swaps it in without blanking the viewer.
+        self.seek_preview_to(target);
+    }
+
+    /// Paint a cached RGBA frame into the preview texture immediately.
+    fn paint_preview_rgba(&mut self, ctx: &egui::Context, rgba: &[u8], position: f64) {
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [preview_stream::WIDTH, preview_stream::HEIGHT], rgba,
+        );
+        if let Some(texture) = self.preview_texture.as_mut() {
+            texture.set(image, egui::TextureOptions::LINEAR);
+        } else {
+            self.preview_texture = Some(ctx.load_texture(
+                "preview-frame", image, egui::TextureOptions::LINEAR,
+            ));
+        }
+        // Drop stale sampled pixels so preview_ui cannot re-paint an older
+        // frame over the cached one.
+        self.preview_pixels = None;
+        self.preview_seconds = position;
+        self.preview_requested_seconds = position;
+        let painted_ms = (position * 1000.0).round() as u64;
+        self.preview_painted_ms = Some(painted_ms);
+        self.preview_error = None;
+        self.maybe_prefetch_next_frame(painted_ms);
+    }
+
+    /// After painting, ask for the next frame in advance so consecutive
+    /// forward steps hit the cache. Bounded to one outstanding prefetch and
+    /// skipped during playback (the native stream drives frames then).
+    fn maybe_prefetch_next_frame(&mut self, painted_ms: u64) {
+        if self.preview_playing || self.prefetch_inflight_ms.is_some() { return; }
+        let Some(job) = self.jobs.iter().find(|j| Some(j.id) == self.selected_job) else { return };
+        let Some(media) = &job.media else { return };
+        let Some(duration) = media.duration_sec.filter(|d| d.is_finite() && *d > 0.0) else { return };
+        let next_ms = painted_ms + 42; // ~ one frame of the 24 fps preview stream
+        if (next_ms as f64) >= duration * 1000.0 { return; }
+        let (job_id, input, ffmpeg) = (
+            job.id,
+            job.input.clone(),
+            model::resolve_tool("ffmpeg", &self.settings.ffmpeg_path),
+        );
+        self.prefetch_inflight_ms = Some(next_ms);
+        media::thumbnail_async(job_id, next_ms, ffmpeg, input, self.sender.clone());
     }
 
     /// Mute toggle for the transport's volume button: stash the current
@@ -1775,6 +1922,10 @@ impl EncoderApp {
                         "native-stream-frame", image, egui::TextureOptions::LINEAR
                     ));
                 }
+                self.preview_cache.insert(
+                    (frame.position * 1000.0).round() as u64,
+                    frame.rgba.clone(),
+                );
                 self.preview_seconds = frame.position;
                 self.preview_requested_seconds = frame.position;
                 ctx.request_repaint();
@@ -1968,14 +2119,16 @@ impl EncoderApp {
                 if ui.add_enabled(step_enabled, egui::Button::new(
                     egui::RichText::new("⏮").size(13.0)).min_size(icon_size)
                 ).on_hover_text("Previous frame").clicked() {
-                    self.seek_preview_to((self.preview_seconds - frame_step).max(0.0));
+                    let target = (self.preview_seconds - frame_step).max(0.0);
+                    self.step_preview_frame(ui.ctx(), target - self.preview_seconds);
                     ui.ctx().request_repaint();
                 }
                 if ui.add_enabled(step_enabled, egui::Button::new(
                     egui::RichText::new("⏭").size(13.0)).min_size(icon_size)
                 ).on_hover_text("Next frame").clicked()
                     && let Some(total) = duration {
-                    self.seek_preview_to((self.preview_seconds + frame_step).min(total));
+                    let target = (self.preview_seconds + frame_step).min(total);
+                    self.step_preview_frame(ui.ctx(), target - self.preview_seconds);
                     ui.ctx().request_repaint();
                 }
                 let playing = live && !paused;
@@ -4700,6 +4853,24 @@ mod tests {
         assert_eq!(app.jobs[1].options.preset, Preset::Flac);
         assert_eq!(app.jobs[2].options.preset, Preset::H264);
         assert_eq!(app.jobs[3].options.preset, Preset::H264);
+    }
+
+    #[test]
+    fn preview_frame_cache_is_bounded_and_finds_nearest() {
+        let mut cache = PreviewFrameCache::new(3);
+        for pos in [100, 200, 300, 400] {
+            cache.insert(pos, vec![pos as u8; 4]);
+        }
+        // Cap 3: after inserting 400 the frame furthest from it (100) is evicted.
+        assert_eq!(cache.lookup(100, 10), None);
+        assert!(cache.lookup(200, 10).is_some());
+        // Nearest-within-tolerance selection.
+        cache.insert(500, vec![1; 4]);
+        assert_eq!(cache.lookup(480, 30), Some(&[1u8; 4][..]));
+        // Outside tolerance misses.
+        assert_eq!(cache.lookup(900, 45), None);
+        cache.clear();
+        assert_eq!(cache.lookup(500, 1000), None);
     }
 
     #[test]
