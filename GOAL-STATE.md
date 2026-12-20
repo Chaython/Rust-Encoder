@@ -158,7 +158,14 @@ more containers MXF/AVI/TS for rewrap, GPU capability matrix, two-pass AV1, ...)
   4th ask_user_question (main reconciliation) timed out again — stop asking每round;
   decision recorded above; user picks it up from reports/GOAL-STATE.
 
-## Prior goal history (abbreviated)## Prior goal history (abbreviated)
+- Round 4: self-review of the frame cache FOUND A REAL BUG I introduced:
+  thumbnails decode at 640:-2 (source aspect) but paint_preview_rgba hardcoded
+  [640,360] -> egui ColorImage size mismatch => debug-build PANIC when stepping
+  frames on non-16:9 media. Fixed: CachedFrame { width, height, rgba } travels
+  with the pixels; insert/lookup/paint all dimension-aware; test updated.
+  Suite 200/0/1, zero warnings. This validates the 'review your own diff' step.
+
+## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)
 goal-2e9c38f6 COMPLETE 2026-12-20: 187/0/1 tests, .enc import, visual identity
 user-confirmed (chrome, layout, pause fix 0c55405, idle preview a8b19e7, BMP pipes
 204e485). Full detail in git history and earlier session logs.
