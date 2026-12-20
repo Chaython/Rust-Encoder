@@ -339,6 +339,16 @@ pub struct EncoderApp {
     native_audio_error: Option<String>,
     native_held_frame: Option<preview_stream::StreamFrame>,
     native_volume: f32,
+    /// Volume restored when the transport's mute toggle is switched back on.
+    pre_mute_volume: f32,
+    /// Loop the marked range: embedded playback restarts at the In point.
+    preview_loop: bool,
+    /// Edit buffers for the transport's two HH:MM:SS:FF timecode boxes.
+    transport_pos_tc: String,
+    transport_out_tc: String,
+    /// Rate limit for loop restarts so a stream that dies at once cannot
+    /// spin the FFmpeg process spawner.
+    loop_restart_at: Option<Instant>,
     preview_last_tick: Instant,
     waveform_for: Option<u64>,
     waveform_pixels: Option<media::Thumbnail>,
@@ -432,6 +442,11 @@ impl EncoderApp {
             native_audio_error: None,
             native_held_frame: None,
             native_volume: 0.8,
+            pre_mute_volume: 0.8,
+            preview_loop: false,
+            transport_pos_tc: "00:00:00:00".into(),
+            transport_out_tc: "00:00:00:00".into(),
+            loop_restart_at: None,
             preview_last_tick: Instant::now(),
             waveform_for: None,
             waveform_pixels: None,
@@ -1486,6 +1501,47 @@ impl EncoderApp {
         self.native_paused_job = id;
     }
 
+    /// Transport seek: move the playhead, stop any embedded playback and let
+    /// the sampled decoder re-request frames at the new position.
+    fn seek_preview_to(&mut self, seconds: f64) {
+        self.preview_seconds = seconds;
+        self.stop_native_video();
+        self.preview_playing = false;
+    }
+
+    /// Mute toggle for the transport's volume button: stash the current
+    /// volume and drop to silence, or restore the stashed level.
+    fn toggle_transport_mute(&mut self) {
+        if self.native_volume > 0.0 {
+            self.pre_mute_volume = self.native_volume;
+            self.native_volume = 0.0;
+        } else {
+            self.native_volume = self.pre_mute_volume.max(0.01);
+        }
+        if let Some(audio) = self.native_audio.as_ref() {
+            audio.set_volume(self.native_volume);
+        }
+    }
+
+    /// Loop restart for embedded playback: relaunch from the top of the
+    /// marked range once a session reached its end. The error, range and
+    /// near-the-end guards keep a stream that dies at once from spinning.
+    fn restart_loop_playback(&mut self) {
+        if self.native_error.is_some() || self.native_audio_error.is_some() { return; }
+        if let Some(at) = self.loop_restart_at
+            && at.elapsed() < Duration::from_millis(250) { return; }
+        let Some(job) = self.jobs.iter().find(|j| Some(j.id) == self.selected_job) else { return; };
+        let Some(media) = job.media.as_ref() else { return; };
+        let Some(duration) = media.duration_sec else { return; };
+        let (start, end) = job.trim_override.unwrap_or_else(||
+            preview_bounds(duration, self.settings.start_seconds, self.settings.end_seconds));
+        if end - start < 0.001 { return; }
+        if self.preview_seconds < end - 0.5 { return; }
+        self.loop_restart_at = Some(Instant::now());
+        self.preview_seconds = start;
+        self.launch_native_video(job.id, job.input.clone(), start, Some(end));
+    }
+
     fn launch_native_video(&mut self, job_id: u64, input: PathBuf,
                            position: f64, stop: Option<f64>) {
         self.stop_native_video();
@@ -1540,12 +1596,16 @@ impl EncoderApp {
             || self.native_audio.as_ref().is_some_and(|audio| self.selected_job != Some(audio.job_id)) {
             self.stop_native_video();
         }
+        let audio_finished = self.native_audio.as_ref().is_some_and(|a| a.finished_playback());
         if let Some(audio) = self.native_audio.as_ref() {
             if let Some(Err(error)) = audio.decoder_result() {
                 self.native_audio_error = Some(error);
             }
-            if audio.finished_playback() {
-                self.native_audio = None;
+        }
+        if audio_finished {
+            self.native_audio = None;
+            if self.preview_loop && self.native_video.is_none() {
+                self.restart_loop_playback();
             }
         }
         let clock = self.native_audio.as_ref().map(NativeAudioPreview::playhead);
@@ -1589,6 +1649,9 @@ impl EncoderApp {
                 self.preview_for = None;
                 self.preview_loading = false;
                 self.preview_requested_seconds = self.preview_seconds;
+                if self.preview_loop {
+                    self.restart_loop_playback();
+                }
             }
         }
     }
@@ -1651,7 +1714,14 @@ impl EncoderApp {
         if requested_bucket > self.preview_requested_seconds || self.preview_seconds == end {
             self.preview_requested_seconds = self.preview_seconds;
         }
-        if self.preview_seconds >= end { self.preview_playing = false; }
+        if self.preview_seconds >= end {
+            if self.preview_loop && end - start > 0.001 {
+                self.preview_seconds = start;
+                self.preview_requested_seconds = start;
+            } else {
+                self.preview_playing = false;
+            }
+        }
     }
 
     fn preview_ui(&mut self, ui: &mut egui::Ui) {
@@ -1717,36 +1787,158 @@ impl EncoderApp {
             let paused = self.native_paused_job == self.selected_job;
             let playable = info.video_codec.is_some()
                 || (!info.audio_tracks.is_empty() && self.settings.audio_stream != -2);
+            // Shutter-style compact transport strip: icon-only buttons and
+            // the two editable HH:MM:SS:FF timecode boxes in one tight row.
+            // Glyph coverage was verified against the bundled proportional
+            // font chain (Ubuntu-Light -> NotoEmoji -> emoji-icon-font);
+            // glyphs missing from every bundled font render as ◻.
+            let fps = info.video_frame_rate.unwrap_or(30.0).max(1.0);
+            let frame_step = 1.0 / fps;
+            let duration = info.duration_sec;
+            let bounds = duration.map(|total| clip_bounds.unwrap_or_else(||
+                preview_bounds(total, self.settings.start_seconds, self.settings.end_seconds)));
+            let has_range = bounds.is_some_and(|(start, end)| end - start >= 0.001);
+            let icon_size = egui::vec2(30.0, 24.0);
             ui.horizontal_wrapped(|ui| {
-                let play_label = if live { "▶ Restart" } else if paused { "▶ Resume" } else { "▶ Play" };
-                if ui.add_enabled(playable, egui::Button::new(play_label)
-                    .min_size(egui::vec2(88.0, 30.0))
-                ).clicked() && let Some(job) = self.jobs.iter()
-                    .find(|j| Some(j.id) == self.selected_job)
+                ui.toggle_value(&mut self.preview_loop, egui::RichText::new("⟳").size(13.0))
+                    .on_hover_text("Loop playback within the marked range");
+                let step_enabled = info.video_codec.is_some() && duration.is_some();
+                if ui.add_enabled(step_enabled, egui::Button::new(
+                    egui::RichText::new("⏮").size(13.0)).min_size(icon_size)
+                ).on_hover_text("Previous frame").clicked() {
+                    self.seek_preview_to((self.preview_seconds - frame_step).max(0.0));
+                    ui.ctx().request_repaint();
+                }
+                if ui.add_enabled(step_enabled, egui::Button::new(
+                    egui::RichText::new("⏭").size(13.0)).min_size(icon_size)
+                ).on_hover_text("Next frame").clicked()
+                    && let Some(total) = duration {
+                    self.seek_preview_to((self.preview_seconds + frame_step).min(total));
+                    ui.ctx().request_repaint();
+                }
+                let playing = live && !paused;
+                let play_tip = if playing { "Pause" }
+                    else if paused { "Resume from the playhead" }
+                    else { "Play from the playhead" };
+                if ui.add_enabled(playable || playing, egui::Button::new(
+                    egui::RichText::new(if playing { "⏸" } else { "▶" }).size(13.0))
+                    .min_size(icon_size)
+                ).on_hover_text(play_tip).clicked()
+                    && let Some(job) = self.jobs.iter().find(|j| Some(j.id) == self.selected_job)
                 {
-                    let (position, until) = info.duration_sec.map(|duration| {
-                        let (start, end) = clip_bounds.unwrap_or_else(||
-                            preview_bounds(duration, self.settings.start_seconds, self.settings.end_seconds));
-                        let position = if self.preview_seconds >= start && self.preview_seconds < end {
-                            self.preview_seconds
-                        } else { start };
-                        (position, Some(end))
-                    }).unwrap_or((self.preview_seconds.max(0.0), None));
-                    self.launch_native_video(job.id, job.input.clone(), position, until);
+                    if playing {
+                        self.pause_native_video();
+                    } else {
+                        let (position, until) = duration.map(|total| {
+                            let (start, end) = bounds.unwrap_or((0.0, total));
+                            let position = if self.preview_seconds >= start && self.preview_seconds < end {
+                                self.preview_seconds
+                            } else { start };
+                            (position, Some(end))
+                        }).unwrap_or((self.preview_seconds.max(0.0), None));
+                        self.launch_native_video(job.id, job.input.clone(), position, until);
+                    }
                 }
-                if ui.add_enabled(live, egui::Button::new("⏸ Pause")).clicked() {
-                    self.pause_native_video();
-                }
-                if ui.add_enabled(live || paused, egui::Button::new("■ Stop")).clicked() {
+                if ui.add_enabled(live || paused, egui::Button::new(
+                    egui::RichText::new("■").size(13.0)).min_size(icon_size)
+                ).on_hover_text("Stop playback").clicked() {
                     self.stop_native_video();
                 }
-                if let Some(audio) = self.native_audio.as_ref() {
-                    ui.label("Volume");
-                    if ui.add(egui::Slider::new(&mut self.native_volume, 0.0..=1.0)
-                        .show_value(false)).changed() {
-                        audio.set_volume(self.native_volume);
+                if ui.add_enabled(has_range, egui::Button::new(
+                    egui::RichText::new("✂").size(13.0)).min_size(icon_size)
+                ).on_hover_text("Queue the marked range as a separate cut").clicked()
+                    && let Some((start, end)) = bounds {
+                    if let Err(error) = self.queue_clip_ranges(&[(start, end)]) {
+                        self.notice = error;
                     }
-                    if audio.underruns() > 4800 { ui.small("Audio underruns detected"); }
+                }
+                let muted = self.native_volume <= 0.0;
+                if ui.add(egui::Button::new(
+                    egui::RichText::new(if muted { "🔇" } else { "🔊" }).size(13.0))
+                    .min_size(icon_size)
+                ).on_hover_text(if muted { "Unmute" } else { "Mute" }).clicked() {
+                    self.toggle_transport_mute();
+                }
+                let vol_changed = ui.add_sized(egui::vec2(70.0, 18.0),
+                    egui::Slider::new(&mut self.native_volume, 0.0..=1.0).show_value(false)
+                ).changed();
+                if vol_changed && let Some(audio) = self.native_audio.as_ref() {
+                    audio.set_volume(self.native_volume);
+                }
+                if self.native_audio.as_ref().is_some_and(|a| a.underruns() > 4800) {
+                    ui.small("Audio underruns detected");
+                }
+                ui.add_space(2.0);
+                // Position timecode: type HH:MM:SS:FF and press Enter to seek.
+                let mut pos_buf = self.transport_pos_tc.clone();
+                let pos_resp = ui.add(egui::TextEdit::singleline(&mut pos_buf)
+                    .id(egui::Id::new("transport_pos_tc"))
+                    .font(egui::FontId::monospace(13.0))
+                    .desired_width(96.0)
+                    .hint_text("HH:MM:SS:FF")
+                ).on_hover_text("Current position — type HH:MM:SS:FF and press Enter to seek");
+                if pos_resp.has_focus() {
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        match (parse_timecode(&pos_buf, fps), duration) {
+                            (Some(secs), Some(total)) => {
+                                let target = secs.clamp(0.0, total);
+                                self.seek_preview_to(target);
+                                ui.ctx().request_repaint();
+                                pos_buf = format_timecode(target, fps);
+                            }
+                            (Some(_), None) => {
+                                self.notice = "Media duration is unknown; cannot seek.".into();
+                                pos_buf = format_timecode(self.preview_seconds, fps);
+                            }
+                            (None, _) => {
+                                self.notice = "Type the position as HH:MM:SS:FF.".into();
+                                pos_buf = format_timecode(self.preview_seconds, fps);
+                            }
+                        }
+                        self.transport_pos_tc = pos_buf.clone();
+                    } else {
+                        self.transport_pos_tc = pos_buf;
+                    }
+                } else {
+                    self.transport_pos_tc = format_timecode(self.preview_seconds, fps);
+                }
+                // Target timecode: the out point, i.e. the end of the retained clip.
+                let displayed_end = bounds.map(|(_, end)| end).unwrap_or(0.0);
+                let mut out_buf = self.transport_out_tc.clone();
+                let out_resp = ui.add_enabled(duration.is_some(),
+                    egui::TextEdit::singleline(&mut out_buf)
+                        .id(egui::Id::new("transport_out_tc"))
+                        .font(egui::FontId::monospace(13.0))
+                        .desired_width(96.0)
+                        .hint_text("HH:MM:SS:FF")
+                ).on_hover_text("Out point (end of the retained clip) — type HH:MM:SS:FF and press Enter to set it");
+                if out_resp.has_focus() {
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        match (parse_timecode(&out_buf, fps), duration, bounds) {
+                            (Some(secs), Some(total), Some((start, _))) => {
+                                if secs - start < 0.001 || total <= start + 0.001 {
+                                    self.notice = "The out point must sit past the in point.".into();
+                                    out_buf = format_timecode(displayed_end, fps);
+                                } else {
+                                    let target = secs.min(total);
+                                    self.cut_undo = self.selected_job.map(|id|
+                                        (id, self.settings.start_seconds, self.settings.end_seconds));
+                                    self.settings.end_seconds = target;
+                                    self.mark_settings_changed();
+                                    out_buf = format_timecode(target, fps);
+                                }
+                            }
+                            _ => {
+                                self.notice = "Type the target as HH:MM:SS:FF.".into();
+                                out_buf = format_timecode(displayed_end, fps);
+                            }
+                        }
+                        self.transport_out_tc = out_buf.clone();
+                    } else {
+                        self.transport_out_tc = out_buf;
+                    }
+                } else {
+                    self.transport_out_tc = format_timecode(displayed_end, fps);
                 }
             });
             if let Some(error) = &self.native_error {
@@ -1840,37 +2032,28 @@ impl EncoderApp {
                     self.stop_native_video();
                     ui.ctx().request_repaint();
                 }
-                let frame_step = 1.0 / info.video_frame_rate.unwrap_or(30.0).max(1.0);
-                let mut seek_changed = false;
+                // Frame stepping and the seconds readout moved into the compact
+                // transport strip above; this row keeps the range and 5-second jumps.
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("⏮ Start").on_hover_text("Seek to the start of the marked range").clicked() {
-                        self.preview_seconds = start;
-                        seek_changed = true;
+                        self.seek_preview_to(start);
+                        ui.ctx().request_repaint();
                     }
-                    if ui.button("−5s").clicked() {
-                        self.preview_seconds = (self.preview_seconds - 5.0).max(0.0);
-                        seek_changed = true;
+                    if ui.button("−5s").on_hover_text("Back 5 seconds").clicked() {
+                        self.seek_preview_to((self.preview_seconds - 5.0).max(0.0));
+                        ui.ctx().request_repaint();
                     }
-                    if ui.add_enabled(info.video_codec.is_some(),
-                        egui::Button::new("◀ Frame")).on_hover_text("Previous video frame").clicked() {
-                        self.preview_seconds = (self.preview_seconds - frame_step).max(0.0);
-                        seek_changed = true;
-                    }
-                    if ui.add_enabled(info.video_codec.is_some(),
-                        egui::Button::new("Frame ▶")).on_hover_text("Next video frame").clicked() {
-                        self.preview_seconds = (self.preview_seconds + frame_step).min(duration);
-                        seek_changed = true;
-                    }
-                    if ui.button("+5s").clicked() {
-                        self.preview_seconds = (self.preview_seconds + 5.0).min(duration);
-                        seek_changed = true;
+                    if ui.button("+5s").on_hover_text("Forward 5 seconds").clicked() {
+                        self.seek_preview_to((self.preview_seconds + 5.0).min(duration));
+                        ui.ctx().request_repaint();
                     }
                     if ui.button("End ⏭").on_hover_text("Seek to the end of the marked range").clicked() {
-                        self.preview_seconds = end;
-                        seek_changed = true;
+                        self.seek_preview_to(end);
+                        ui.ctx().request_repaint();
                     }
-                    ui.label(format!("{:.3}s / {:.3}s", self.preview_seconds, duration));
                 });
+                // Stop lives in the icon strip; the mark controls stay reachable
+                // as one compact secondary row under the timeline.
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Mark In").on_hover_text("Set start of retained clip at playhead").clicked() {
                         self.cut_undo = self.selected_job.map(|id|
@@ -1892,17 +2075,17 @@ impl EncoderApp {
                             self.notice = "Move at least 1 ms after the In point to mark Out.".into();
                         }
                     }
-                    if ui.button("Go In").clicked() {
-                        self.preview_seconds = start;
-                        seek_changed = true;
+                    if ui.button("Go In").on_hover_text("Seek to the In point").clicked() {
+                        self.seek_preview_to(start);
+                        ui.ctx().request_repaint();
                     }
-                    if ui.button("Go Out").clicked() {
-                        self.preview_seconds = end;
-                        seek_changed = true;
+                    if ui.button("Go Out").on_hover_text("Seek to the Out point").clicked() {
+                        self.seek_preview_to(end);
+                        ui.ctx().request_repaint();
                     }
                     if ui.add_enabled(self.cut_undo.as_ref().is_some_and(|(id, _, _)|
-                        Some(*id) == self.selected_job), egui::Button::new("↶ Undo marks")
-                    ).clicked() {
+                        Some(*id) == self.selected_job), egui::Button::new("Undo marks")
+                    ).on_hover_text("Restore the In/Out marks from before the last change").clicked() {
                         if let Some((_, before, after)) = self.cut_undo.take() {
                             self.settings.start_seconds = before;
                             self.settings.end_seconds = after;
@@ -1989,12 +2172,6 @@ impl EncoderApp {
                         }
                     }
                 });
-                if seek_changed {
-                    self.stop_native_video();
-                    self.preview_requested_seconds = self.preview_seconds;
-                    self.preview_playing = false;
-                    ui.ctx().request_repaint();
-                }
                 if self.preview_playing { ui.ctx().request_repaint_after(Duration::from_millis(50)); }
             }
             ui.collapsing("Detailed media streams", |ui| {
@@ -3458,6 +3635,40 @@ fn preview_bounds(duration: f64, start: f64, end: f64) -> (f64, f64) {
     if end <= start { (0.0, duration) } else { (start, end) }
 }
 
+/// Shutter-style HH:MM:SS:FF timecode for the transport strip. Frames are
+/// counted at the media frame rate rounded to whole frames; NTSC drop-frame
+/// accounting is out of scope for the preview player.
+fn format_timecode(seconds: f64, fps: f64) -> String {
+    let rate = fps.round().max(1.0) as i64;
+    let total = (seconds.max(0.0) * rate as f64).round() as i64;
+    let h = total / (3600 * rate);
+    let m = (total / (60 * rate)) % 60;
+    let s = (total / rate) % 60;
+    let f = total % rate;
+    format!("{h:02}:{m:02}:{s:02}:{f:02}")
+}
+
+/// Parse a typed HH:MM:SS:FF timecode back to seconds. Only the exact four
+/// Shutter fields are accepted; anything else returns None so the caller can
+/// report the bad edit and restore the displayed value.
+fn parse_timecode(text: &str, fps: f64) -> Option<f64> {
+    let parts: Vec<&str> = text.split(':').map(str::trim).collect();
+    if parts.len() != 4 { return None; }
+    let mut values = [0i64; 4];
+    for (slot, part) in values.iter_mut().zip(parts) {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        *slot = part.parse().ok()?;
+    }
+    let [h, m, s, f] = values;
+    let rate = fps.round().max(1.0) as i64;
+    if m >= 60 || s >= 60 || f >= rate { return None; }
+    let total_seconds = h.checked_mul(3600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(s)?;
+    let frames = total_seconds as f64 * rate as f64 + f as f64;
+    Some(frames / rate as f64)
+}
+
 impl eframe::App for EncoderApp {
     // eframe 0.36 uses `App::ui` for the native root viewport.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -4286,6 +4497,73 @@ mod tests {
         assert!(settings.audio_replacement_path.is_empty());
         assert!(!settings.audio_swap_stereo);
         assert_eq!(settings.audio_channel_gains, [1.0; 8]);
+    }
+
+    #[test]
+    fn transport_timecode_boxes_round_trip() {
+        assert_eq!(format_timecode(0.0, 30.0), "00:00:00:00");
+        assert_eq!(format_timecode(15.0 + 2.0 / 30.0, 30.0), "00:00:15:02");
+        assert_eq!(format_timecode(3661.0, 25.0), "01:01:01:00");
+        assert_eq!(parse_timecode("00:00:15:02", 30.0).map(|s| format_timecode(s, 30.0)).as_deref(),
+            Some("00:00:15:02"));
+        assert_eq!(parse_timecode("01:01:01:12", 25.0).map(|s| format_timecode(s, 25.0)).as_deref(),
+            Some("01:01:01:12"));
+        assert!(parse_timecode("00:00:15", 30.0).is_none(), "three fields are rejected");
+        assert!(parse_timecode("not a timecode", 30.0).is_none());
+        assert!(parse_timecode("00:70:00:00", 30.0).is_none(), "minutes above 59");
+        assert!(parse_timecode("00:00:00:30", 30.0).is_none(), "frames at the rate");
+        assert!(parse_timecode("99999999999999999999:00:00:00", 30.0).is_none(), "overflow rejected");
+    }
+
+    #[test]
+    fn transport_mute_toggle_remembers_the_volume() {
+        let mut app = EncoderApp::new();
+        app.native_volume = 0.6;
+        app.toggle_transport_mute();
+        assert_eq!(app.native_volume, 0.0);
+        app.toggle_transport_mute();
+        assert!((app.native_volume - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn loop_wraps_sampled_playback_and_stop_ends_it() {
+        let mut app = EncoderApp::new();
+        app.settings = Settings::default();
+        app.settings.start_seconds = 2.0;
+        app.settings.end_seconds = 4.0;
+        app.jobs.push(dummy_job(1, JobState::Queued, Preset::H264));
+        app.jobs[0].media = Some(MediaInfo { duration_sec: Some(10.0), ..Default::default() });
+        app.selected_job = Some(1);
+        app.preview_seconds = 3.9;
+        app.preview_playing = true;
+        app.preview_loop = true;
+        app.preview_last_tick = Instant::now() - Duration::from_secs(1);
+        app.tick_playback();
+        assert_eq!(app.preview_seconds, 2.0, "loop restarts at the In point");
+        assert!(app.preview_playing, "loop keeps playback running");
+        app.preview_loop = false;
+        app.preview_seconds = 3.9;
+        app.preview_playing = true;
+        app.preview_last_tick = Instant::now() - Duration::from_secs(1);
+        app.tick_playback();
+        assert!(!app.preview_playing, "without loop playback stops at the Out point");
+    }
+
+    #[test]
+    fn transport_strip_renders_for_selected_media() {
+        egui::__run_test_ui(|ui| {
+            let mut app = EncoderApp::new();
+            app.settings = Settings::default();
+            app.jobs.push(dummy_job(1, JobState::Queued, Preset::H264));
+            app.jobs[0].media = Some(MediaInfo {
+                duration_sec: Some(15.0),
+                video_codec: Some("h264".into()),
+                video_frame_rate: Some(30.0),
+                ..Default::default()
+            });
+            app.selected_job = Some(1);
+            app.preview_ui(ui);
+        });
     }
 }
 
