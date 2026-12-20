@@ -819,35 +819,44 @@ impl EncoderApp {
         );
     }
 
+    /// FFmpeg/FFprobe dependency status, drawn inline inside the single-row
+    /// header band: spinner/label plus the recheck button. The install
+    /// directory and any long failure text move to hover tooltips so the
+    /// header stays one line.
     fn dependencies_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            match &self.dependency_state {
-                DependencyState::Checking => { ui.spinner(); ui.label("Checking FFmpeg tools…"); }
-                DependencyState::Downloading(message) => {
-                    ui.spinner();
-                    ui.label(message);
-                }
-                DependencyState::Extracting => {
-                    ui.spinner();
-                    ui.label("Verifying and installing FFmpeg/FFprobe into user data…");
-                }
-                DependencyState::Ready { installed, directory } => {
-                    let status = if *installed { "FFmpeg and FFprobe installed" }
-                        else { "FFmpeg and FFprobe available" };
-                    ui.label(status);
-                    if let Some(dir) = directory {
-                        ui.small(dir.display().to_string());
-                    }
-                }
-                DependencyState::Failed(message) => {
-                    ui.colored_label(egui::Color32::LIGHT_RED, message);
+        match &self.dependency_state {
+            DependencyState::Checking => { ui.spinner(); ui.label("Checking FFmpeg tools…"); }
+            DependencyState::Downloading(message) => {
+                ui.spinner();
+                ui.label(message);
+            }
+            DependencyState::Extracting => {
+                ui.spinner();
+                ui.label("Verifying and installing FFmpeg/FFprobe into user data…");
+            }
+            DependencyState::Ready { installed, directory } => {
+                let status = if *installed { "FFmpeg and FFprobe installed" }
+                    else { "FFmpeg and FFprobe available" };
+                let label = ui.label(status);
+                if let Some(dir) = directory {
+                    label.on_hover_text(dir.display().to_string());
                 }
             }
-            if matches!(self.dependency_state, DependencyState::Failed(_) | DependencyState::Ready { .. })
-                && ui.button("Recheck / install tools").clicked() {
-                    self.retry_dependencies();
+            DependencyState::Failed(message) => {
+                // Cap long failure text to the single row; the full message
+                // stays reachable on hover.
+                let mut chars = message.chars();
+                let head: String = chars.by_ref().take(60).collect();
+                let display = if chars.next().is_some() { format!("{head}…") } else { head };
+                let label = ui.colored_label(egui::Color32::LIGHT_RED, &display);
+                label.on_hover_text(message.as_str());
             }
-        });
+        }
+        if matches!(self.dependency_state, DependencyState::Failed(_) | DependencyState::Ready { .. })
+            && ui.button("Recheck / install tools").clicked()
+        {
+            self.retry_dependencies();
+        }
     }
 
     fn poll_events(&mut self) {
@@ -1042,81 +1051,28 @@ impl EncoderApp {
         self.mark_settings_changed();
     }
 
+    /// Shutter-style top bar consolidated into a single row: app title and
+    /// FFmpeg/FFprobe dependency status on the left, and the profile/preset/
+    /// layout tools collapsed into one '•••' overflow menu on the right.
+    /// STATUS_BAR (#232328) fill with a 1 px WINDOW_BORDER (#2D2D2D) line on
+    /// top and bottom (~6 px padding). The custom undecorated title bar,
+    /// window-control dots and Magneto font remain deferred.
     fn header_ui(&mut self, ui: &mut egui::Ui) {
-        self.dependencies_ui(ui);
-        // Shutter-style top bar: STATUS_BAR (#232328) fill with a 1 px
-        // WINDOW_BORDER (#2D2D2D) line on top and bottom (~6 px padding).
         let band = egui::Frame::NONE
             .fill(shutter_theme::STATUS_BAR)
             .inner_margin(egui::Margin::symmetric(10, 6));
         let band_resp = band.show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Rust Encoder").strong().color(shutter_theme::C225).size(20.0));
                 ui.label(egui::RichText::new("Media encoder").small());
                 ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).small().color(shutter_theme::C120));
                 ui.separator();
-            if ui.button("Save profile…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Rust Encoder profile", &["json"])
-                    .set_file_name("encoder-profile.json").save_file()
-            {
-                match serde_json::to_vec_pretty(&self.settings)
-                    .map_err(|e| e.to_string())
-                    .and_then(|data| std::fs::write(path, data).map_err(|e| e.to_string()))
-                {
-                    Ok(()) => self.notice = "Profile saved.".into(),
-                    Err(e) => self.notice = format!("Unable to save profile: {e}"),
-                }
-            }
-            if ui.button("Load profile…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Rust Encoder profile", &["json"]).pick_file()
-            {
-                match std::fs::read(path).map_err(|e| e.to_string())
-                    .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).map_err(|e| e.to_string()))
-                {
-                    Ok(settings) => { self.settings = settings; self.mark_settings_changed(); self.notice = "Profile loaded.".into(); }
-                    Err(e) => self.notice = format!("Unable to load profile: {e}"),
-                }
-            }
-            if ui.button("Import Shutter preset…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Shutter Encoder preset", &["enc"])
-                    .pick_file()
-            {
-                // Import into a clean codec profile while retaining local tool,
-                // destination and desktop preferences from this installation.
-                let mut base = Settings::default();
-                base.output_dir = self.settings.output_dir.clone();
-                base.ffmpeg_path = self.settings.ffmpeg_path.clone();
-                base.ffprobe_path = self.settings.ffprobe_path.clone();
-                base.ffplay_path = self.settings.ffplay_path.clone();
-                base.dark_theme = self.settings.dark_theme;
-                base.workspace_left_fraction = self.settings.workspace_left_fraction;
-                base.workspace_right_fraction = self.settings.workspace_right_fraction;
-                match rust_encoder::shutter_preset::import_file(&path, &base) {
-                    Ok(imported) => {
-                        let applied = imported.applied.join(", ");
-                        let skipped = imported.skipped.join(", ");
-                        self.settings = imported.settings;
-                        sanitize_codec_settings(&mut self.settings);
-                        self.mark_settings_changed();
-                        self.notice = format!("Imported: {applied}. {}",
-                            if skipped.is_empty() { "Other legacy settings are not converted.".to_owned() }
-                            else { format!("Skipped: {skipped}. Other legacy settings are not converted.") });
-                    }
-                    Err(error) => self.notice = format!("Shutter preset import failed: {error}"),
-                }
-            }
-            ui.separator();
-            if ui.checkbox(&mut self.settings.dark_theme, "Dark theme").changed() {
-                self.mark_settings_changed();
-            }
-            if ui.button("Reset layout").on_hover_text("Restore default pane widths").clicked() {
-                self.settings.workspace_left_fraction = 0.21;
-                self.settings.workspace_right_fraction = 0.29;
-                self.mark_settings_changed();
-            }
+                // Dependency status shares the row with the title.
+                self.dependencies_ui(ui);
+                // Overflow menu: keeps the header a single row.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.profile_menu(ui);
+                });
             });
         });
         let band_rect = band_resp.response.rect;
@@ -1129,6 +1085,97 @@ impl EncoderApp {
             egui::Stroke::new(1.0, shutter_theme::WINDOW_BORDER),
         );
         ui.separator();
+    }
+
+    /// '•••' overflow menu holding the tools that used to be separate
+    /// header buttons: profile save/load, Shutter preset import, dark theme
+    /// toggle and layout reset. Every action keeps its previous behaviour;
+    /// the menu closes before any blocking file dialog opens.
+    fn profile_menu(&mut self, ui: &mut egui::Ui) {
+        let response = ui.menu_button("•••", |ui| {
+            if ui.button("Save profile…").clicked() {
+                ui.close();
+                self.save_profile();
+            }
+            if ui.button("Load profile…").clicked() {
+                ui.close();
+                self.load_profile();
+            }
+            if ui.button("Import Shutter preset…").clicked() {
+                ui.close();
+                self.import_shutter_preset();
+            }
+            ui.separator();
+            if ui.checkbox(&mut self.settings.dark_theme, "Dark theme").changed() {
+                self.mark_settings_changed();
+            }
+            if ui.button("Reset layout").on_hover_text("Restore default pane widths").clicked() {
+                ui.close();
+                self.settings.workspace_left_fraction = 0.21;
+                self.settings.workspace_right_fraction = 0.29;
+                self.mark_settings_changed();
+            }
+        });
+        response.response.on_hover_text("Profile, presets & layout");
+    }
+
+    fn save_profile(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Rust Encoder profile", &["json"])
+            .set_file_name("encoder-profile.json").save_file()
+        {
+            match serde_json::to_vec_pretty(&self.settings)
+                .map_err(|e| e.to_string())
+                .and_then(|data| std::fs::write(path, data).map_err(|e| e.to_string()))
+            {
+                Ok(()) => self.notice = "Profile saved.".into(),
+                Err(e) => self.notice = format!("Unable to save profile: {e}"),
+            }
+        }
+    }
+
+    fn load_profile(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Rust Encoder profile", &["json"]).pick_file()
+        {
+            match std::fs::read(path).map_err(|e| e.to_string())
+                .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).map_err(|e| e.to_string()))
+            {
+                Ok(settings) => { self.settings = settings; self.mark_settings_changed(); self.notice = "Profile loaded.".into(); }
+                Err(e) => self.notice = format!("Unable to load profile: {e}"),
+            }
+        }
+    }
+
+    fn import_shutter_preset(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Shutter Encoder preset", &["enc"])
+            .pick_file()
+        {
+            // Import into a clean codec profile while retaining local tool,
+            // destination and desktop preferences from this installation.
+            let mut base = Settings::default();
+            base.output_dir = self.settings.output_dir.clone();
+            base.ffmpeg_path = self.settings.ffmpeg_path.clone();
+            base.ffprobe_path = self.settings.ffprobe_path.clone();
+            base.ffplay_path = self.settings.ffplay_path.clone();
+            base.dark_theme = self.settings.dark_theme;
+            base.workspace_left_fraction = self.settings.workspace_left_fraction;
+            base.workspace_right_fraction = self.settings.workspace_right_fraction;
+            match rust_encoder::shutter_preset::import_file(&path, &base) {
+                Ok(imported) => {
+                    let applied = imported.applied.join(", ");
+                    let skipped = imported.skipped.join(", ");
+                    self.settings = imported.settings;
+                    sanitize_codec_settings(&mut self.settings);
+                    self.mark_settings_changed();
+                    self.notice = format!("Imported: {applied}. {}",
+                        if skipped.is_empty() { "Other legacy settings are not converted.".to_owned() }
+                        else { format!("Skipped: {skipped}. Other legacy settings are not converted.") });
+                }
+                Err(error) => self.notice = format!("Shutter preset import failed: {error}"),
+            }
+        }
     }
 
     /// Shutter 'Choose files' panel: title, pill Browse/Clear buttons, the
