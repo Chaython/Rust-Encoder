@@ -165,7 +165,16 @@ more containers MXF/AVI/TS for rewrap, GPU capability matrix, two-pass AV1, ...)
   with the pixels; insert/lookup/paint all dimension-aware; test updated.
   Suite 200/0/1, zero warnings. This validates the 'review your own diff' step.
 
-## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)
+- Round 5: no new bugs. Port measured HARD (remote restructured to flat layout:
+  app.rs/encode.rs at root vs src/ locally; 31 files, ~±9k lines diverge) — port
+  prep deliberately NOT attempted; main reconciliation stays a user decision.
+  TODO/FIXME scan: zero. preview_stream.rs full review: sound (bounded 2-frame
+  channel + try_send drop, pipe dropped before wait, try_wait reaping without
+  holding the child mutex, stop()/Drop kill — no zombie/deadlock path).
+  Drag fix b4f70ba diff reviewed: sound (extents pre-captured, drag widget
+  before controls, ±6px matches band margin).
+
+## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)## Prior goal history (abbreviated)
 goal-2e9c38f6 COMPLETE 2026-12-20: 187/0/1 tests, .enc import, visual identity
 user-confirmed (chrome, layout, pause fix 0c55405, idle preview a8b19e7, BMP pipes
 204e485). Full detail in git history and earlier session logs.
