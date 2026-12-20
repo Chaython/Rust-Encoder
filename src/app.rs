@@ -2355,8 +2355,20 @@ impl EncoderApp {
                 let width = ui.available_width().max(100.0);
                 let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 24.0),
                     egui::Sense::click_and_drag());
+                {
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, 4.0, ui.visuals().faint_bg_color);
+                }
+                // Volume histogram inside the timeline strip (Shutter-style):
+                // the decoded waveform stretches across the track so the
+                // range highlight and playhead marks sit on top of the audio
+                // picture instead of a separate panel.
+                if let Some(texture) = &self.waveform_texture {
+                    ui.put(rect, |ui: &mut egui::Ui| {
+                        ui.image((texture.id(), rect.size()))
+                    });
+                }
                 let painter = ui.painter();
-                painter.rect_filled(rect, 4.0, ui.visuals().faint_bg_color);
                 let x_at = |seconds: f64| rect.left() + (seconds / duration).clamp(0.0, 1.0) as f32 * rect.width();
                 if end > start {
                     painter.rect_filled(
