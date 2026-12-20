@@ -396,20 +396,30 @@ impl PreviewFrameCache {
     }
 }
 
-/// Per-column lit-coverage of a waveform image (0-255), averaged into
-/// `buckets` buckets for the timeline volume histogram. Dark background
-/// pixels do not count, so silence reads as ~0 and loud passages as ~255.
+/// Per-column waveform envelope height (0-255) of a waveform image, peak-
+/// held into `buckets` buckets for the timeline volume histogram. Each
+/// column measures how tall the drawn waveform is there (topmost to
+/// bottommost lit pixel), so loud passages reach high and silence reads
+/// ~0 — matching the visual amplitude the eye expects. Coverage/area was
+/// the first attempt and failed: it diluted peaks into 1-4 px slivers.
 fn waveform_volume_buckets(rgba: &[u8], width: usize, height: usize, buckets: usize) -> Vec<u8> {
     if width == 0 || height == 0 || buckets == 0 || rgba.len() < width * height * 4 {
         return Vec::new();
     }
-    let mut cols = vec![0u16; width];
-    for y in 0..height {
-        let row = &rgba[y * width * 4..(y + 1) * width * 4];
-        for x in 0..width {
-            let px = &row[x * 4..x * 4 + 4];
+    let mut col_env = vec![0u8; width];
+    for x in 0..width {
+        let mut min_y = usize::MAX;
+        let mut max_y = 0usize;
+        for y in 0..height {
+            let px = &rgba[(y * width + x) * 4..(y * width + x) * 4 + 4];
             let lum = (u32::from(px[0]) + u32::from(px[1]) + u32::from(px[2])) / 3;
-            if lum > 24 { cols[x] += 1; }
+            if lum > 24 {
+                if y < min_y { min_y = y; }
+                if y > max_y { max_y = y; }
+            }
+        }
+        if min_y <= max_y {
+            col_env[x] = (((max_y - min_y + 1) * 255) / height).min(255) as u8;
         }
     }
     let per = width.div_ceil(buckets);
@@ -417,10 +427,7 @@ fn waveform_volume_buckets(rgba: &[u8], width: usize, height: usize, buckets: us
         let s = b * per;
         let e = (s + per).min(width);
         if s >= e { return 0u8; }
-        let sum: u32 = cols[s..e].iter()
-            .map(|&c| (u32::from(c) * 255) / (height as u32))
-            .sum();
-        (sum / u32::try_from(e - s).unwrap_or(1)).min(255) as u8
+        col_env[s..e].iter().copied().max().unwrap_or(0)
     }).collect()
 }
 
@@ -2432,7 +2439,7 @@ impl EncoderApp {
                 let (start, end) = clip_bounds.unwrap_or_else(||
                     preview_bounds(duration, self.settings.start_seconds, self.settings.end_seconds));
                 let width = ui.available_width().max(100.0);
-                let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 24.0),
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0),
                     egui::Sense::click_and_drag());
                 {
                     let painter = ui.painter();
@@ -2449,10 +2456,17 @@ impl EncoderApp {
                     let bar_w = rect.width() / buckets as f32;
                     let center_y = rect.center().y;
                     let max_h = rect.height() - 4.0;
+                    // Auto-normalize to the loudest bucket: quiet recordings
+                    // (envelopes that only reach a quarter of the lane) would
+                    // otherwise draw 1-4 px slivers at raw scale. Relative
+                    // shape — the point of a histogram — is preserved.
+                    let vmax = volume.iter().copied().max().unwrap_or(0).max(1) as f32;
                     let painter = ui.painter();
                     for (i, &v) in volume.iter().enumerate() {
                         if v == 0 { continue; }
-                        let h = (f32::from(v) / 255.0) * max_h;
+                        // Floor the height so quiet-but-nonzero buckets stay
+                        // visible as a thin line instead of a sub-pixel dot.
+                        let h = ((f32::from(v) / vmax) * max_h).max(1.5);
                         let x0 = rect.left() + i as f32 * bar_w;
                         painter.rect_filled(
                             egui::Rect::from_min_max(
