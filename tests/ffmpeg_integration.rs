@@ -14,6 +14,7 @@ fn options(preset: Preset) -> EncodeOptions {
         target_width: 0, audio_bitrate_kbps: 128, audio_codec: AudioCodec::Auto,
         start_seconds: 0.0, end_seconds: 0.0, normalize_audio: false, normalization_target_lufs: -16, audio_fade_in_seconds: 0.0, video_fade_in_seconds: 0.0, audio_fade_out_seconds: 0.0, video_fade_out_seconds: 0.0,
         hardware_encoder: HardwareEncoder::Software, frame_rate: 0, frame_rate_numerator: 0, frame_rate_denominator: 1,
+        gpu_decoding: rust_encoder::model::GpuAccel::Auto, gpu_filtering: rust_encoder::model::GpuAccel::Auto,
         crop_width: 0, crop_height: 0, crop_x: 0, crop_y: 0,
         rotate_degrees: 0, flip_horizontal: false, flip_vertical: false,
         audio_stream: -1, audio_mix_secondary_stream: -1, audio_mix_extra_tracks: Vec::new(), subtitle_stream: -1, video_stream: 0,

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use rust_encoder::{
     encode::{self, Event},
     media::{self, MediaInfo},
-    model::{self, ColorSignal, EncodeOptions, HardwareEncoder, Preset, Settings},
+    model::{self, ColorSignal, EncodeOptions, GpuAccel, HardwareEncoder, Preset, Settings},
     player::{self, PlaybackSession},
     preview_stream::{self, NativeVideoPreview},
     audio_preview::NativeAudioPreview,
@@ -4041,6 +4041,18 @@ impl EncoderApp {
                         if !self.notice.is_empty() {
                             ui.colored_label(egui::Color32::LIGHT_RED, &self.notice);
                         } else {
+                            // GPU decode/filter combos: gate on the scan report (one real
+                            // one-frame encode pass per backend). Auto is always enabled.
+                            let mut gpu_changed = false;
+                            gpu_changed |= gpu_accel_combo(ui, "GPU decoding:", &mut self.settings.gpu_decoding,
+                                &self.hardware_scan, self.settings.preset,
+                                "CUDA decoding requires an NVENC-capable GPU and driver.");
+                            ui.add_space(8.0);
+                            gpu_changed |= gpu_accel_combo(ui, "GPU filtering:", &mut self.settings.gpu_filtering,
+                                &self.hardware_scan, self.settings.preset,
+                                "GPU zero-copy filtering requires an NVENC-capable GPU and driver.");
+                            if gpu_changed { self.mark_settings_changed(); }
+                            ui.add_space(8.0);
                             ui.label(egui::RichText::new("Hardware acceleration:").small().color(shutter_theme::C120))
                                 .on_hover_text("Options gate on a real one-frame FFmpeg encode test with the installed driver; the background scan enables them.");
                             let mut changed = false;
@@ -4083,6 +4095,31 @@ impl EncoderApp {
 /// conversion. Virtual scrolling only builds UI widgets for visible indices.
 /// Clear invisible, incompatible options after preset or GPU switches.
 /// Validation in the encoding worker remains authoritative.
+fn gpu_accel_combo(ui: &mut egui::Ui, label: &str, value: &mut GpuAccel,
+    hardware_scan: &Option<Capabilities>, preset: Preset,
+    tooltip: &str) -> bool {
+    let mut changed = false;
+    ui.label(egui::RichText::new(label).small().color(shutter_theme::C120))
+        .on_hover_text(tooltip);
+    egui::ComboBox::from_id_salt(label)
+        .selected_text(value.label())
+        .show_ui(ui, |ui| {
+            for accel in GpuAccel::ALL {
+                let enabled = accel == GpuAccel::Auto
+                    || accel.gate_encoder().is_some_and(|encoder|
+                        hardware_scan.as_ref().is_some_and(|report|
+                            report.supports(encoder, preset)));
+                let clicked = ui.add_enabled(enabled,
+                    egui::Button::selectable(*value == accel, accel.label())).clicked();
+                if clicked {
+                    *value = accel;
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
 fn quality_mode_label(encoder: HardwareEncoder) -> &'static str {
     match encoder {
         HardwareEncoder::Software => "Constant quality (CRF)",

@@ -321,6 +321,59 @@ impl HardwareEncoder {
     }
 }
 
+/// GPU decode/filter acceleration backend. `Auto` means no explicit
+/// `-hwaccel`; FFmpeg decodes in software. A non-`Auto` choice inserts
+/// `-hwaccel <name>` before the primary input, and when both decoding and
+/// filtering opt in, `-hwaccel_output_format <name>` keeps frames in GPU
+/// memory through the filter chain (zero-copy).
+///
+/// The UI gates each backend on the background hardware scan: CUDA is
+/// offered only when NVENC passed a real one-frame encode test, QSV only
+/// when Quick Sync passed, and so on. A scan pass proves the backend works
+/// with the installed driver, so the combos never advertise what the
+/// machine cannot use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GpuAccel {
+    #[default]
+    Auto,
+    Cuda,
+    Qsv,
+    Amf,
+    VideoToolbox,
+}
+
+impl GpuAccel {
+    pub const ALL: [Self; 5] = [Self::Auto, Self::Cuda, Self::Qsv, Self::Amf, Self::VideoToolbox];
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Cuda => "NVIDIA CUDA",
+            Self::Qsv => "Intel Quick Sync",
+            Self::Amf => "AMD AMF",
+            Self::VideoToolbox => "Apple VideoToolbox",
+        }
+    }
+    /// FFmpeg `-hwaccel` / `-hwaccel_output_format` value. `None` for `Auto`.
+    pub const fn hwaccel_name(self) -> Option<&'static str> {
+        match self {
+            Self::Cuda => Some("cuda"),
+            Self::Qsv => Some("qsv"),
+            Self::Amf => Some("d3d11va"),
+            Self::VideoToolbox => Some("videotoolbox"),
+            Self::Auto => None,
+        }
+    }
+    pub const fn gate_encoder(self) -> Option<HardwareEncoder> {
+        match self {
+            Self::Cuda => Some(HardwareEncoder::Nvenc),
+            Self::Qsv => Some(HardwareEncoder::Qsv),
+            Self::Amf => Some(HardwareEncoder::Amf),
+            Self::VideoToolbox => Some(HardwareEncoder::VideoToolbox),
+            Self::Auto => None,
+        }
+    }
+}
+
 /// Stream metadata only: changing the tag does NOT change source color or
 /// perform HDR/SDR tone mapping. Use only on correctly graded source material.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,6 +436,8 @@ pub struct Settings {
     #[serde(default)]
     pub video_fade_out_seconds: f32,
     pub hardware_encoder: HardwareEncoder,
+    pub gpu_decoding: GpuAccel,
+    pub gpu_filtering: GpuAccel,
     pub frame_rate: u16, // 0 keeps the source frame rate
     #[serde(default)]
     pub frame_rate_numerator: u32, // 0 uses integer FPS; otherwise rational FPS
@@ -533,6 +588,7 @@ impl Default for Settings {
             normalize_audio: false, normalization_target_lufs: -16, audio_fade_in_seconds: 0.0,
             video_fade_in_seconds: 0.0, audio_fade_out_seconds: 0.0, video_fade_out_seconds: 0.0,
             hardware_encoder: HardwareEncoder::Software, frame_rate: 0, frame_rate_numerator: 0, frame_rate_denominator: 1,
+            gpu_decoding: GpuAccel::Auto, gpu_filtering: GpuAccel::Auto,
             crop_width: 0, crop_height: 0, crop_x: 0, crop_y: 0,
             rotate_degrees: 0, flip_horizontal: false, flip_vertical: false,
             audio_stream: -1, audio_mix_secondary_stream: -1, audio_mix_extra_tracks: Vec::new(), subtitle_stream: -1, video_stream: 0,
@@ -599,6 +655,8 @@ pub struct EncodeOptions {
     pub audio_fade_out_seconds: f32,
     pub video_fade_out_seconds: f32,
     pub hardware_encoder: HardwareEncoder,
+    pub gpu_decoding: GpuAccel,
+    pub gpu_filtering: GpuAccel,
     pub frame_rate: u16, // 0 keeps the source frame rate
     pub frame_rate_numerator: u32, // 0 uses integer FPS; otherwise rational FPS
     pub frame_rate_denominator: u32,
@@ -712,6 +770,7 @@ impl Settings {
             audio_fade_out_seconds: self.audio_fade_out_seconds,
             video_fade_out_seconds: self.video_fade_out_seconds,
             hardware_encoder: self.hardware_encoder, frame_rate: self.frame_rate,
+            gpu_decoding: self.gpu_decoding, gpu_filtering: self.gpu_filtering,
             frame_rate_numerator: self.frame_rate_numerator,
             frame_rate_denominator: self.frame_rate_denominator,
             crop_width: self.crop_width, crop_height: self.crop_height,
@@ -914,6 +973,15 @@ mod tests {
         assert_eq!(settings.audio_channel_gains, [1.0; 8]);
         assert_eq!(settings.encode_options().audio_channel_extract, u8::MAX);
         assert_eq!(settings.encode_options().source_audio_channels, 0);
+    }
+    #[test]
+    fn legacy_settings_without_gpu_fields_load_auto() {
+        let json = r#"{"preset":"H264","quality":24}"#;
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(settings.gpu_decoding, GpuAccel::Auto);
+        assert_eq!(settings.gpu_filtering, GpuAccel::Auto);
+        assert_eq!(settings.encode_options().gpu_decoding, GpuAccel::Auto);
+        assert_eq!(settings.encode_options().gpu_filtering, GpuAccel::Auto);
     }
     #[test]
     fn settings_json_roundtrip() {

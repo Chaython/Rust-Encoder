@@ -1,4 +1,4 @@
-use crate::{media::{ChildGuard, MediaInfo, run_tool_output}, model::{AudioCodec, ColorSignal, EncodeOptions, HardwareEncoder, Preset}};
+use crate::{media::{ChildGuard, MediaInfo, run_tool_output}, model::{AudioCodec, ColorSignal, EncodeOptions, GpuAccel, HardwareEncoder, Preset}};
 use crossbeam_channel::Sender;
 use std::{
     collections::VecDeque, ffi::OsString, fs::{self, File, OpenOptions}, io::{BufRead, BufReader, Write},
@@ -1055,6 +1055,18 @@ pub fn build_args_with_loudness(
         "-stats_period", "0.25", "-progress", "pipe:1", "-n"]
         .iter().map(|v| OsString::from(*v)).collect();
     macro_rules! arg { ($value:expr) => { args.push(OsString::from(($value).to_string())) }; }
+    // GPU decode acceleration: `-hwaccel` is an input option and must
+    // precede the primary `-i`. Zero-copy filtering
+    // (`-hwaccel_output_format`) is added only when both decoding and
+    // filtering opt in; software-only filters may then fail with FFmpeg's
+    // own error, which the encoding worker surfaces.
+    let hwaccel = if o.preset.video() { o.gpu_decoding.hwaccel_name() } else { None };
+    if let Some(name) = hwaccel {
+        arg!("-hwaccel"); arg!(name);
+        if o.gpu_filtering != GpuAccel::Auto {
+            arg!("-hwaccel_output_format"); arg!(name);
+        }
+    }
     if o.image_sequence_import {
         let pattern = sequence_pattern(input).ok_or(
             "Image sequence import needs a numbered frame (e.g. frame_0001.png)")?;
@@ -2566,6 +2578,7 @@ mod tests {
             audio_fade_in_seconds: 0.0, video_fade_in_seconds: 0.0,
             audio_fade_out_seconds: 0.0, video_fade_out_seconds: 0.0,
             hardware_encoder: HardwareEncoder::Software,
+            gpu_decoding: GpuAccel::Auto, gpu_filtering: GpuAccel::Auto,
             frame_rate: 0, frame_rate_numerator: 0, frame_rate_denominator: 1, crop_width: 0, crop_height: 0, crop_x: 0, crop_y: 0,
             rotate_degrees: 0, flip_horizontal: false, flip_vertical: false,
             audio_stream: -1, audio_mix_secondary_stream: -1, audio_mix_extra_tracks: Vec::new(), subtitle_stream: -1, video_stream: 0,
@@ -4689,6 +4702,69 @@ fn dnxhd_requires_target_bitrate() {
     let mut o = options(Preset::Dnxhd);
     o.use_video_bitrate = true;
     assert!(validate_options(&o).is_ok());
+}
+
+#[test]
+fn gpu_auto_adds_no_hwaccel() {
+    let dir = crate::media::test_temp_dir().join(format!("gpu-auto-{:?}", std::thread::current().id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("source.mp4");
+    fs::write(&input, b"fixture").unwrap();
+    let output = dir.join("out.mp4");
+    let o = options(Preset::H264);
+    let args = build_args(&input, &output, &o).unwrap();
+    assert!(!args.iter().any(|a| a.to_string_lossy() == "-hwaccel"),
+        "Auto must not add -hwaccel");
+    assert!(!args.iter().any(|a| a.to_string_lossy() == "-hwaccel_output_format"),
+        "Auto must not add -hwaccel_output_format");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn gpu_decoding_inserts_hwaccel_before_input() {
+    let dir = crate::media::test_temp_dir().join(format!("gpu-hwaccel-{:?}", std::thread::current().id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("source.mp4");
+    fs::write(&input, b"fixture").unwrap();
+    let output = dir.join("out.mp4");
+    let mut o = options(Preset::H264);
+    o.output_dir = Some(dir.clone());
+    o.gpu_decoding = GpuAccel::Cuda;
+    let args = build_args(&input, &output, &o).unwrap();
+    let mut input_idx = None;
+    let mut hwaccel_idx = None;
+    for (i, a) in args.iter().enumerate() {
+        if a.to_string_lossy() == "-i" { input_idx = Some(i); }
+        if a.to_string_lossy() == "-hwaccel" { hwaccel_idx = Some(i); }
+    }
+    let input_idx = input_idx.expect("-i present");
+    let hwaccel_idx = hwaccel_idx.expect("-hwaccel present");
+    assert_eq!(hwaccel_idx, input_idx - 2, "-hwaccel must immediately precede -i");
+    assert_eq!(args[hwaccel_idx + 1].to_string_lossy(), "cuda");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn gpu_decoding_and_filtering_add_hwaccel_output_format() {
+    let dir = crate::media::test_temp_dir().join(format!("gpu-format-{:?}", std::thread::current().id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("source.mp4");
+    fs::write(&input, b"fixture").unwrap();
+    let output = dir.join("out.mp4");
+    let mut o = options(Preset::H264);
+    o.output_dir = Some(dir.clone());
+    o.gpu_decoding = GpuAccel::Cuda;
+    o.gpu_filtering = GpuAccel::Cuda;
+    let args = build_args(&input, &output, &o).unwrap();
+    let mut found_output_format = false;
+    for (i, a) in args.iter().enumerate() {
+        if a.to_string_lossy() == "-hwaccel_output_format" {
+            found_output_format = true;
+            assert_eq!(args[i + 1].to_string_lossy(), "cuda");
+        }
+    }
+    assert!(found_output_format, "-hwaccel_output_format cuda expected");
+    let _ = fs::remove_dir_all(dir);
 }
 
 }
