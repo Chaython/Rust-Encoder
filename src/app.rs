@@ -4007,19 +4007,42 @@ impl EncoderApp {
             [rect.left_top(), rect.right_top()],
             egui::Stroke::new(1.0, shutter_theme::WINDOW_BORDER),
         );
-        ui.allocate_ui_with_layout(
-            rect.size(),
-            egui::Layout::top_down(egui::Align::Center),
-            |inner| {
-                inner.horizontal(|ui| {
-                    // Left zone: credit.
-                    ui.label(egui::RichText::new("by Chaython").small().color(shutter_theme::C120));
-                    // Center zone: hardware acceleration (replaced by notice when active).
-                    ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+        // Fixed-width zones (left credit / center controls / right copyright) so
+        // nothing drifts or disappears: nested centered layouts inside a single
+        // horizontal row collapsed the sibling zones in egui.
+        let left_w = (rect.width() * 0.22).min(220.0);
+        let right_w = (rect.width() * 0.14).min(140.0);
+        let left_rect = egui::Rect::from_min_size(rect.left_top(), egui::vec2(left_w, rect.height()));
+        let right_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - right_w, rect.top()),
+            egui::vec2(right_w, rect.height()));
+        let center_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + left_w, rect.top()),
+            egui::vec2((rect.width() - left_w - right_w).max(0.0), rect.height()));
+        {
+            let mut zone = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
+            zone.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("by Chaython").small().color(shutter_theme::C120));
+            });
+        }
+        {
+            let mut zone = ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
+            zone.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                // Explicit offset keeps the year pinned near the right edge of
+                // the zone regardless of egui's right_to_left child-UI quirks.
+                ui.add_space(right_w - 40.0);
+                ui.label(egui::RichText::new("2026").small().color(shutter_theme::C120));
+            });
+        }
+        {
+            let mut zone = ui.new_child(egui::UiBuilder::new().max_rect(center_rect));
+            zone.horizontal(|ui| {
                         if !self.notice.is_empty() {
                             ui.colored_label(egui::Color32::LIGHT_RED, &self.notice);
                         } else {
-                            ui.label(egui::RichText::new("Hardware acceleration:").small().color(shutter_theme::C120));
+                            ui.label(egui::RichText::new("Hardware acceleration:").small().color(shutter_theme::C120))
+                                .on_hover_text("Options gate on a real one-frame FFmpeg encode test with the installed driver; the background scan enables them.");
                             let mut changed = false;
                             if self.hardware_scanning {
                                 ui.spinner(); ui.small("Testing hardware encoders…");
@@ -4048,20 +4071,10 @@ impl EncoderApp {
                                             }).is_some();
                                     }
                                 });
-                            if matches!(self.settings.preset, Preset::H264 | Preset::H265) {
-                                ui.small("Hardware choices require a real one-frame FFmpeg encode with the installed driver.");
-                            } else {
-                                ui.small("Hardware selection currently supports H.264 and H.265 functions.");
-                            }
                             if changed { self.mark_settings_changed(); }
                         }
-                    });
-                    // Right zone: copyright.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new("2026").small().color(shutter_theme::C120));
-                    });
-                });
             });
+        }
     }
 
 }
