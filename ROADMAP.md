@@ -5,7 +5,7 @@ See [FEATURE_PARITY.md](FEATURE_PARITY.md) for a more granular list. A checked e
 ## Encoding foundation
 - [x] Rust GUI, queued jobs, portable cross-platform CI builds
 - [x] Asynchronous metadata/progress, status, error reporting, cancellation
-- [x] 23 FFmpeg-backed functions, including rewrap, audio extraction, still extraction, subtitles, MD5 and media diagnostics
+- [x] 61 FFmpeg-backed function presets (src/model.rs), including rewrap, audio extraction, still extraction, subtitles, MD5 and media diagnostics
 - [x] Seekable still-frame previews; track language/channel metadata
 - [x] Trim, resize, crop, rotate, flips, output FPS, one-pass normalization, stream selection
 - [x] YADIF deinterlace, HQDN3D denoise, sharpen, basic color adjustments; mono/stereo/sample-rate conversion and audio gain
@@ -14,7 +14,8 @@ See [FEATURE_PARITY.md](FEATURE_PARITY.md) for a more granular list. A checked e
 - [x] Color management: LUT grading, HDR→SDR tone mapping (incl. untagged sources), BT.709/BT.2020 conversion with retagging, HDR10 mastering/CLL metadata
 - [x] Watermark overlay (position/scale/opacity), motion-compensated frame interpolation, CFR/VFR mode
 - [ ] 12-bit output, advanced deinterlace cadence
-- [ ] GPU capability detection, parameter compatibility/fallback and 2-pass normalization
+- [x] GPU capability detection (async one-frame probe gating) and accurate measured two-pass loudness normalization
+- [ ] GPU parameter compatibility/fallback matrix
 - [ ] More codecs, containers, formats, professional profiles, caption workflows
 
 ## Editing, analysis and specialist tools

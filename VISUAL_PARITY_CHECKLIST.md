@@ -27,23 +27,25 @@ Verify the Rust Encoder app matches Shutter Encoder's design. Based on VISUAL_PA
 - [ ] Section titles light #EBEBF0.
 
 ## 5. File / job list
-- [ ] List area filled #232528.  *** KNOWN GAP: currently NOT C35-filled (deferred). ***
+- [x] List area filled #232528 — FIXED: render_file_list_box fills C35 (src/app.rs).
 
 ## 6. Controls
-- [ ] Buttons: Shutter uses a full 'pill' radius. *** KNOWN GAP: Rust currently radius ~15. ***
+- [x] Buttons: ALL buttons pill-shaped (PILL_RADIUS=99) — primary pill_button, secondary/danger helpers, and the 12 transport Button::new with corner_radius (2026-12-24).
 - [ ] Combos/text fields radius ~15; checkboxes ~8; progress bars fully rounded.
 - [ ] Accent/selection #669ECC; hover #81C6FD; destructive red #E64B3C.
 
 ## 7. Status bar (footer)
 - [ ] #232328 band + a #2D2D2D top border line.
 
-## 8. Typography  *** KNOWN GAP ***
-- [ ] Shutter: title 'Magneto', body 'FreeSans', bold 'Montserrat'. Rust uses egui bundled fonts (close, not identical).
+## 8. Typography  *** FIXED (2026-12-24 audit) ***
+- [x] Shutter: title 'Magneto', body 'FreeSans', bold 'Montserrat'. All three .ttf files are bundled under assets/fonts/ and installed via install_fonts().
 
-## Known gaps — scrutinize these most
-1. File-list C35 fill (deferred).
-2. Pill-button radius (deferred).
-3. Exact fonts Magneto/FreeSans (deferred).
-4. Custom undecorated title bar + window icons (deferred).
+## Known gaps — status after 2026-12-24 audit
+1. File-list C35 fill — FIXED.
+2. Pill-button radius — FIXED (all buttons pill-shaped, 2026-12-24).
+3. Exact fonts Magneto/FreeSans/Montserrat — FIXED (bundled in assets/fonts).
+4. Custom undecorated title bar — DONE (decorations off + custom header with window controls); window icon — FIXED (ref/icon.png embedded at compile time with graceful fallback, 2026-12-24).
+5. Hover #81C6FD (HIGHLIGHT) wired into hovered widget borders and destructive #E64B3C (RED) into danger buttons — FIXED (2026-12-24).
+Note: the app uses 13 collapsible sections vs the checklist's 9 — an intentional deviation, not a defect.
 
 Everything else should be a close match. Note: exact pixel-identity across Swing-vs-egui is not fully attainable; the goal is close visual parity.

@@ -29,3 +29,16 @@
 - VISUAL_PARITY_CHECKLIST.md deferrals remain deliberate.
 - Test baseline: 201 passed / 0 failed / 1 ignored (verified on merged main).
 - Lag report (~6:23): no measurable cause; machine idle; zombies killed.
+
+## 2026-12-24 parity audit + ESET finding
+- Full audit (feature/visual/code) done: NOT full functional parity (missing scene detection, transcription, offline detection, OP-Atom/AS-10, VMAF, inserts, screen capture, FTP/email send); visual close, gaps being fixed (pill radius, window icon, HIGHLIGHT/RED wiring).
+- cargo test '63 failures' was ENVIRONMENTAL: ESET Security 20.0.7.0 (C:\Program Files\ESET\ESET Security, ekrn running) blocks writes to %TEMP%/Desktop/C:\Windows\Temp by unknown executables (deterministic; PowerShell/cmd and workspace writes OK). Workaround: `$env:TEMP="$PWD\target\tmp"` before cargo test -> 201 passed/0 failed/1 ignored. Fix: ESET GUI (F5) exclusions for the project folder or test binary; check tray icon -> View log files for the exact blocking rule (behavior-monitor module, ebehmoni.dll, suspected; logs not shell-accessible).
+- Docs reconciled same day: README/ROADMAP 61 presets (was '23 functions'), checklist gap statuses, FEATURE_PARITY audit note.
+
+## 2026-12-24 fix session (post-audit)
+- Backend hardening (Local Qwen4 fallback; NIM dropped 5x TRANSPORT, Google 429-exhausted): shared run_tool_output spawn helper + ChildGuard kill-on-drop in media.rs/encode.rs/audio_preview.rs; kill errors reported, no silent ignores; test fixtures on crate::media::test_temp_dir() with target/scratch fallback. Lead line-by-line review + verify re-run: PASS.
+- UI/visual (Local Qwen4 fallback): HIGHLIGHT #81C6FD -> hover border strokes, RED #E64B3C -> danger buttons (dead_code allows removed); window icon ref/icon.png embedded with fallback; ALL buttons pill-shaped (secondary/danger helpers + 12 transport Button::new). Test-only expect('nearest frame') kept (asserts in-tolerance hit). Lead review + verify: PASS.
+- Final gate (mounted Qwen4, read-only): PASS on both tasks + docs; no blocking defects; cleared to commit.
+- Merged-tree verification: cargo test 202 passed / 0 failed / 1 ignored (new baseline); cargo build OK; clippy exit 0 (14 pre-existing warnings); identity Chaython.
+- Routing log: Google accounts 1+2 each 429 twice (dropped per ladder); NIM children 5x TRANSPORT (retried; final code slices ran on Local Qwen4 = downgraded, reviewed per policy). ESET investigation done by Lead after 2 child TRANSPORT drops.
+- User action item: ESET exclusion for the project (see finding above) or keep the TEMP workaround.
