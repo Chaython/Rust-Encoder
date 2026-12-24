@@ -889,17 +889,44 @@ pub fn settings_path() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("rust-encoder").join("settings.json"))
 }
 
+/// Portable fallback settings file next to the executable, used when the
+/// profile directory is not writable (e.g. antivirus blocking unsigned
+/// executables from the user profile). See save_settings.
+pub fn settings_fallback_path() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(|dir| dir.join("rust-encoder-settings.json"))
+}
+
+/// Loads whichever of the profile or portable settings file is newer, so a
+/// machine that can only save to the portable copy still resumes from it.
 pub fn load_settings() -> Settings {
-    let Some(path) = settings_path() else { return Settings::default() };
-    std::fs::read_to_string(path).ok()
-        .and_then(|contents| serde_json::from_str(&contents).ok()).unwrap_or_default()
+    let mut best: Option<(std::time::SystemTime, Settings)> = None;
+    for path in [settings_path(), settings_fallback_path()].into_iter().flatten() {
+        let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else { continue };
+        let Ok(contents) = std::fs::read_to_string(&path) else { continue };
+        let Ok(parsed) = serde_json::from_str::<Settings>(&contents) else { continue };
+        if best.as_ref().map_or(true, |(previous, _)| mtime > *previous) {
+            best = Some((mtime, parsed));
+        }
+    }
+    best.map(|(_, settings)| settings).unwrap_or_default()
 }
 
 pub fn save_settings(settings: &Settings) -> std::io::Result<()> {
-    let path = settings_path().ok_or(std::io::Error::other("config directory unavailable"))?;
-    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
     let content = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
-    write_atomic_with_retry(&path, &content)
+    if let Some(path) = settings_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if write_atomic_with_retry(&path, &content).is_ok() {
+            return Ok(());
+        }
+    }
+    // Some security software (ESET among them) blocks unsigned executables
+    // from writing anywhere under the user profile; keep settings
+    // functional by falling back to the portable file next to the exe.
+    let fallback = settings_fallback_path()
+        .ok_or_else(|| std::io::Error::other("config directory unavailable"))?;
+    write_atomic_with_retry(&fallback, &content)
 }
 
 /// Atomic file replace with retry. Rename replaces the destination on modern

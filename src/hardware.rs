@@ -85,9 +85,24 @@ fn available_hwaccels(output: &str) -> Vec<String> {
 
 /// Tiny encoded fixture for decoder smoke tests; None when no software
 /// encoder can produce one.
+/// Scratch directory for the decoder smoke fixture: prefer the system temp
+/// dir, but security software (ESET) blocks unsigned executables there;
+/// fall back to the executable's own directory, which portable installs can
+/// always write to.
+fn fixture_dir() -> Option<PathBuf> {
+    let mut candidates = vec![
+        std::env::temp_dir().join(format!("rust-encoder-hwsmoke-{}", std::process::id())),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("rust-encoder-hwsmoke"));
+        }
+    }
+    candidates.into_iter().find(|dir| fs::create_dir_all(dir).is_ok())
+}
+
 fn make_decode_fixture(ffmpeg: &Path) -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("rust-encoder-hwsmoke-{}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
+    let dir = fixture_dir()?;
     let fixture = dir.join("fixture.mp4");
     let status = Command::new(ffmpeg)
         .args(["-nostdin", "-hide_banner", "-loglevel", "error",

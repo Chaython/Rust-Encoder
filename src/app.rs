@@ -4023,7 +4023,7 @@ impl EncoderApp {
             let mut zone = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
             zone.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("by Chaython").small().color(shutter_theme::C120));
+                ui.label(egui::RichText::new("by Chaython Meredith").small().color(shutter_theme::C120));
             });
         }
         {
@@ -4032,7 +4032,7 @@ impl EncoderApp {
                 // Explicit offset keeps the year pinned near the right edge of
                 // the zone regardless of egui's right_to_left child-UI quirks.
                 ui.add_space(right_w - 40.0);
-                ui.label(egui::RichText::new("2026").small().color(shutter_theme::C120));
+                ui.label(egui::RichText::new("© 2026").small().color(shutter_theme::C120));
             });
         }
         {
