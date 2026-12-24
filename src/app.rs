@@ -3758,46 +3758,6 @@ impl EncoderApp {
                 });
             });
 
-        egui::CollapsingHeader::new(egui::RichText::new("Hardware encoder").color(shutter_theme::EBEBF0))
-            .default_open(false)
-            .show_background(true)
-            .show(ui, |ui| {
-                shutter_theme::section_body(ui, |ui| {
-                    if matches!(self.settings.preset, Preset::H264 | Preset::H265) {
-                    ui.horizontal(|ui| {
-                        if self.hardware_scanning {
-                            ui.spinner(); ui.small("Testing hardware encoders…");
-                        } else if shutter_theme::secondary_button(ui, "Rescan hardware").clicked() {
-                            self.start_hardware_scan();
-                        }
-                    });
-                    if let Some(error) = &self.hardware_error {
-                        ui.colored_label(egui::Color32::LIGHT_RED, error);
-                    }
-                    egui::ComboBox::from_id_salt("hardware-encoder")
-                        .selected_text(self.settings.hardware_encoder.label())
-                        .show_ui(ui, |ui| {
-                            for encoder in HardwareEncoder::ALL {
-                                let supported = encoder == HardwareEncoder::Software
-                                    || self.hardware_scan.as_ref().is_some_and(|report|
-                                        report.supports(encoder, self.settings.preset));
-                                changed |= ui.add_enabled(supported,
-                                    egui::Button::selectable(
-                                        self.settings.hardware_encoder == encoder,
-                                        encoder.label(),
-                                    )).clicked().then(|| {
-                                        self.settings.hardware_encoder = encoder;
-                                        if encoder != HardwareEncoder::Software {
-                                            self.settings.two_pass = false;
-                                        }
-                                    }).is_some();
-                            }
-                        });
-                    ui.small("Hardware choices are enabled only after FFmpeg completes a real one-frame encode with the installed driver. Scan runs in the background.");
-                } else { ui.small("Hardware selection currently supports H.264 and H.265 functions."); }
-                });
-            });
-
         egui::CollapsingHeader::new(egui::RichText::new("Cut / trim").color(shutter_theme::EBEBF0))
             .default_open(true)
             .show_background(true)
@@ -4038,10 +3998,9 @@ impl EncoderApp {
 
     fn footer_ui(&mut self, ui: &mut egui::Ui) {
         // Shutter status bar: STATUS_BAR fill (#232328) with a 1px WINDOW_BORDER
-        // (#2D2D2D) top band, ~22 px tall. The queue controls and the progress
-        // readout now live in the left column (Shutter keeps them out of the
-        // status bar); the footer keeps the notice channel for save/load,
-        // download and validation errors.
+        // (#2D2D2D) top band, ~22 px tall. Zones: credit (left), hardware
+        // acceleration selector (center), copyright (right). The red notice
+        // channel replaces the center zone when non-empty.
         let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 22.0));
         ui.painter().rect_filled(rect, 0.0, shutter_theme::STATUS_BAR);
         ui.painter().line_segment(
@@ -4052,13 +4011,59 @@ impl EncoderApp {
             rect.size(),
             egui::Layout::top_down(egui::Align::Center),
             |inner| {
-                inner.horizontal_wrapped(|ui| {
-                    if !self.notice.is_empty() {
-                        ui.colored_label(egui::Color32::LIGHT_RED, &self.notice);
-                    }
+                inner.horizontal(|ui| {
+                    // Left zone: credit.
+                    ui.label(egui::RichText::new("by Chaython").small().color(shutter_theme::C120));
+                    // Center zone: hardware acceleration (replaced by notice when active).
+                    ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                        if !self.notice.is_empty() {
+                            ui.colored_label(egui::Color32::LIGHT_RED, &self.notice);
+                        } else {
+                            ui.label(egui::RichText::new("Hardware acceleration:").small().color(shutter_theme::C120));
+                            let mut changed = false;
+                            if self.hardware_scanning {
+                                ui.spinner(); ui.small("Testing hardware encoders…");
+                            } else if shutter_theme::secondary_button(ui, "Rescan").clicked() {
+                                self.start_hardware_scan();
+                            }
+                            if let Some(error) = &self.hardware_error {
+                                ui.colored_label(egui::Color32::LIGHT_RED, error);
+                            }
+                            egui::ComboBox::from_id_salt("hardware-encoder")
+                                .selected_text(self.settings.hardware_encoder.label())
+                                .show_ui(ui, |ui| {
+                                    for encoder in HardwareEncoder::ALL {
+                                        let supported = encoder == HardwareEncoder::Software
+                                            || self.hardware_scan.as_ref().is_some_and(|report|
+                                                report.supports(encoder, self.settings.preset));
+                                        changed |= ui.add_enabled(supported,
+                                            egui::Button::selectable(
+                                                self.settings.hardware_encoder == encoder,
+                                                encoder.label(),
+                                            )).clicked().then(|| {
+                                                self.settings.hardware_encoder = encoder;
+                                                if encoder != HardwareEncoder::Software {
+                                                    self.settings.two_pass = false;
+                                                }
+                                            }).is_some();
+                                    }
+                                });
+                            if matches!(self.settings.preset, Preset::H264 | Preset::H265) {
+                                ui.small("Hardware choices require a real one-frame FFmpeg encode with the installed driver.");
+                            } else {
+                                ui.small("Hardware selection currently supports H.264 and H.265 functions.");
+                            }
+                            if changed { self.mark_settings_changed(); }
+                        }
+                    });
+                    // Right zone: copyright.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new("2026").small().color(shutter_theme::C120));
+                    });
                 });
             });
     }
+
 }
 
 /// Filter only the indices, not entire job clones; empty query avoids filename
