@@ -4,7 +4,7 @@
 use crate::model::{HardwareEncoder, Preset};
 use crossbeam_channel::Sender;
 use std::{
-    path::{Path, PathBuf}, process::{Command, Stdio},
+    fs, path::{Path, PathBuf}, process::{Command, Stdio},
     thread, time::{Duration, Instant},
 };
 
@@ -18,6 +18,10 @@ pub struct Capabilities {
     pub h264: Vec<HardwareEncoder>,
     pub h265: Vec<HardwareEncoder>,
     pub ffmpeg: PathBuf,
+    /// Decoder backends verified on THIS machine by FFmpeg itself: the
+    /// build's `-hwaccels` list intersected with a real one-frame decode
+    /// smoke test per entry (device presence, not just compile-time list).
+    pub hwaccels: Vec<String>,
 }
 
 impl Capabilities {
@@ -44,9 +48,65 @@ fn available_encoders(output: &str) -> Vec<String> {
 /// built with NVENC may be running on a machine without NVIDIA hardware).
 fn usable_codec(ffmpeg: &Path, codec: &str) -> bool {
     let mut child = match Command::new(ffmpeg)
+        // 256x256 @ 10 fps: NVENC rejects tiny/1-fps lavfi sources on some
+        // drivers (RTX 50-series reproduced this), which once hid a working
+        // NVENC from the probe. 5 frames keeps the test trivial but robust.
         .args(["-nostdin", "-hide_banner", "-loglevel", "error",
-            "-f", "lavfi", "-i", "color=c=black:s=128x128:r=1:d=1",
-            "-frames:v", "1", "-an", "-c:v", codec, "-f", "null", "-"])
+            "-f", "lavfi", "-i", "color=c=black:s=256x256:r=10:d=1",
+            "-frames:v", "5", "-an", "-c:v", codec, "-f", "null", "-"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn() {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Err(_) => { let _ = child.kill(); let _ = child.wait(); return false; }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(60)),
+        }
+    }
+}
+
+/// Parse FFmpeg's own `-hwaccels` listing (header line dropped).
+fn available_hwaccels(output: &str) -> Vec<String> {
+    output.lines()
+        .skip(1)
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// Tiny encoded fixture for decoder smoke tests; None when no software
+/// encoder can produce one.
+fn make_decode_fixture(ffmpeg: &Path) -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("rust-encoder-hwsmoke-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let fixture = dir.join("fixture.mp4");
+    let status = Command::new(ffmpeg)
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=256x256:r=10:d=1",
+            "-frames:v", "5", "-an", "-c:v", "mpeg4", "-y"])
+        .arg(&fixture)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status()
+        .ok()?;
+    status.success().then_some(fixture)
+}
+
+/// One-frame hardware decode smoke test with a deadline, like usable_codec.
+fn decode_smoke(ffmpeg: &Path, fixture: &Path, hwaccel: &str) -> bool {
+    let mut child = match Command::new(ffmpeg)
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error",
+            "-hwaccel", hwaccel, "-i"])
+        .arg(fixture)
+        .args(["-frames:v", "1", "-an", "-f", "null", "-"])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .spawn() {
         Ok(child) => child,
@@ -89,6 +149,25 @@ pub fn detect(ffmpeg: &Path) -> Result<Capabilities, String> {
             }
         }
     }
+    // Decoder detection is FFmpeg-driven: parse the build's own -hwaccels
+    // list, then verify each entry with a real one-frame decode of a tiny
+    // fixture, so the UI never offers a decoder the binary cannot run here.
+    if let Ok(output) = Command::new(ffmpeg)
+        .args(["-hide_banner", "-hwaccels"])
+        .stdin(Stdio::null()).output()
+    {
+        if output.status.success() {
+            let listed = available_hwaccels(&String::from_utf8_lossy(&output.stdout));
+            if let Some(fixture) = make_decode_fixture(ffmpeg) {
+                for name in &listed {
+                    if decode_smoke(ffmpeg, &fixture, name) {
+                        result.hwaccels.push(name.clone());
+                    }
+                }
+                let _ = fs::remove_file(&fixture);
+            }
+        }
+    }
     Ok(result)
 }
 
@@ -99,6 +178,13 @@ pub fn start_scan(ffmpeg: PathBuf, tx: Sender<Result<Capabilities, String>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parse_hwaccels_list_drops_header_and_blanks() {
+        let output = "Hardware acceleration methods:\ncuda\nqsv\n\nd3d11va\n";
+        let parsed = available_hwaccels(output);
+        assert_eq!(parsed, vec!["cuda".to_owned(), "qsv".to_owned(), "d3d11va".to_owned()]);
+    }
+
     #[test]
     fn parse_encoder_list_excludes_decoders_and_audio() {
         let output = "Encoders:\n V..... h264_nvenc NVIDIA\n V..... libx264 H264\n A..... aac audio\n D..... bogus decoder\n";
@@ -114,6 +200,7 @@ mod tests {
             ffmpeg: PathBuf::from("ffmpeg"),
             h264: vec![HardwareEncoder::Nvenc],
             h265: vec![HardwareEncoder::Qsv],
+            ..Default::default()
         };
         assert!(report.supports(HardwareEncoder::Nvenc, Preset::H264));
         assert!(!report.supports(HardwareEncoder::Nvenc, Preset::H265));

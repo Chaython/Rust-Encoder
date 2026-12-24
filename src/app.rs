@@ -4045,12 +4045,12 @@ impl EncoderApp {
                             // one-frame encode pass per backend). Auto is always enabled.
                             let mut gpu_changed = false;
                             gpu_changed |= gpu_accel_combo(ui, "GPU decoding:", &mut self.settings.gpu_decoding,
-                                &self.hardware_scan, self.settings.preset,
-                                "CUDA decoding requires an NVENC-capable GPU and driver.");
+                                &self.hardware_scan,
+                                "Backends appear only after FFmpeg's own -hwaccels list plus a real one-frame decode smoke test pass on this machine.");
                             ui.add_space(8.0);
                             gpu_changed |= gpu_accel_combo(ui, "GPU filtering:", &mut self.settings.gpu_filtering,
-                                &self.hardware_scan, self.settings.preset,
-                                "GPU zero-copy filtering requires an NVENC-capable GPU and driver.");
+                                &self.hardware_scan,
+                                "Zero-copy filtering needs the matching decode backend to pass the FFmpeg decode smoke test.");
                             if gpu_changed { self.mark_settings_changed(); }
                             ui.add_space(8.0);
                             ui.label(egui::RichText::new("Hardware acceleration:").small().color(shutter_theme::C120))
@@ -4096,7 +4096,7 @@ impl EncoderApp {
 /// Clear invisible, incompatible options after preset or GPU switches.
 /// Validation in the encoding worker remains authoritative.
 fn gpu_accel_combo(ui: &mut egui::Ui, label: &str, value: &mut GpuAccel,
-    hardware_scan: &Option<Capabilities>, preset: Preset,
+    hardware_scan: &Option<Capabilities>,
     tooltip: &str) -> bool {
     let mut changed = false;
     ui.label(egui::RichText::new(label).small().color(shutter_theme::C120))
@@ -4105,10 +4105,13 @@ fn gpu_accel_combo(ui: &mut egui::Ui, label: &str, value: &mut GpuAccel,
         .selected_text(value.label())
         .show_ui(ui, |ui| {
             for accel in GpuAccel::ALL {
+                // FFmpeg-driven gating: the backend's hwaccel names must
+                // appear in the scan's verified decoder list.
                 let enabled = accel == GpuAccel::Auto
-                    || accel.gate_encoder().is_some_and(|encoder|
+                    || accel.hwaccel_names().is_some_and(|names|
                         hardware_scan.as_ref().is_some_and(|report|
-                            report.supports(encoder, preset)));
+                            names.iter().any(|name|
+                                report.hwaccels.iter().any(|h| h == name))));
                 let clicked = ui.add_enabled(enabled,
                     egui::Button::selectable(*value == accel, accel.label())).clicked();
                 if clicked {
@@ -4450,7 +4453,10 @@ impl eframe::App for EncoderApp {
         self.header_ui(ui);
         let width = ui.available_width();
         let height = ui.available_height();
-        let body_height = (height - 108.0).max(210.0);
+        // Header is already excluded from `height`; only the 22px footer band
+        // (+2px border) remains below the body, so the status bar sits flush
+        // at the window bottom instead of leaving a dead strip under it.
+        let body_height = (height - 24.0).max(210.0);
         if width >= 1250.0 {
             let (left, center, right) = pane_widths(
                 width, self.settings.workspace_left_fraction, self.settings.workspace_right_fraction

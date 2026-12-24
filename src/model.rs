@@ -363,6 +363,17 @@ impl GpuAccel {
             Self::Auto => None,
         }
     }
+    /// FFmpeg `-hwaccels` entries that satisfy this backend, for gating the
+    /// decode/filter combos on the FFmpeg-verified decoder report.
+    pub const fn hwaccel_names(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Cuda => Some(&["cuda"]),
+            Self::Qsv => Some(&["qsv"]),
+            Self::Amf => Some(&["d3d11va", "d3d12va", "amf"]),
+            Self::VideoToolbox => Some(&["videotoolbox"]),
+            Self::Auto => None,
+        }
+    }
     pub const fn gate_encoder(self) -> Option<HardwareEncoder> {
         match self {
             Self::Cuda => Some(HardwareEncoder::Nvenc),
