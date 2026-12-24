@@ -382,12 +382,14 @@ pub const THEME_COLOR: Color32 = Color32::from_rgb(102, 158, 204);
 /// Darken #346C9A
 pub const DARKEN: Color32 = Color32::from_rgb(52, 108, 154);
 
-/// Highlight #81C6FD (Shutter palette reference; not yet wired into a widget)
-#[allow(dead_code)]
+/// Highlight #81C6FD (FlatLaf `highlightColor` = themeColor + 25): the hover
+/// and focus accent. Shutter paints checkbox/slider hover borders and focused
+/// borders with it (VISUAL_PARITY_SPEC.md, highlightColor row); wired into the
+/// hovered widget stroke in [`apply`] below.
 pub const HIGHLIGHT: Color32 = Color32::from_rgb(129, 198, 253);
 
-/// Error red #E64B3C (Shutter palette reference; not yet wired into a widget)
-#[allow(dead_code)]
+/// Error red #E64B3C: destructive action fill. Wired into the danger button
+/// helpers below ([`danger_button`] / [`danger_small_button`]).
 pub const RED: Color32 = Color32::from_rgb(230, 75, 60);
 
 /// Status/top bar #232328
@@ -451,7 +453,9 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
 
         w.hovered.bg_fill = C60;
         w.hovered.weak_bg_fill = C60;
-        w.hovered.bg_stroke = Stroke::new(1.0, THEME_COLOR);
+        // Spec: the hover/focus accent is highlightColor #81C6FD (checkbox
+        // hover border, slider hover, focused border), not the selection blue.
+        w.hovered.bg_stroke = Stroke::new(1.0, HIGHLIGHT);
         w.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
         w.hovered.corner_radius = CornerRadius::same(FIELD_RADIUS as u8);
         w.hovered.expansion = 0.0;
@@ -500,6 +504,31 @@ pub fn section_body(ui: &mut egui::Ui, add_body: impl FnOnce(&mut egui::Ui)) {
 pub fn pill_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
     let button = egui::Button::new(text).corner_radius(PILL_RADIUS as u8);
     ui.add_enabled(enabled, button)
+}
+
+/// Shutter-style secondary button: the theme's button colors with the same
+/// pill shape as [`pill_button`] (`Button.arc = 99`). For the many small
+/// actions scattered through the panels and tool rows.
+pub fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(text).corner_radius(PILL_RADIUS as u8))
+}
+
+/// Small variant of [`secondary_button`] — `ui.small_button` sizing with the
+/// pill shape, for compact rows (job list, EDL controls).
+pub fn secondary_small_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(text).small().corner_radius(PILL_RADIUS as u8))
+}
+
+/// Destructive action button (delete / remove / clear): permanent Shutter red
+/// `#E64B3C` fill with the pill shape. [`egui::Button::fill`] overrides the
+/// hover/active background effects, so the red stays stable in every state.
+pub fn danger_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(text).fill(RED).corner_radius(PILL_RADIUS as u8))
+}
+
+/// Small variant of [`danger_button`].
+pub fn danger_small_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(text).small().fill(RED).corner_radius(PILL_RADIUS as u8))
 }
 
 /// Frame for a left-column workflow panel: c30 fill, c42 hairline border and

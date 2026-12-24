@@ -1,5 +1,123 @@
 use serde::Deserialize;
-use std::{path::{Path, PathBuf}, process::Command};
+use std::{path::{Path, PathBuf}, process::{Child, Command}};
+
+/// Shared spawn helper for the external media tools (ffprobe, ffmpeg,
+/// yt-dlp): runs the command to completion, checks its exit status, and
+/// reports launch failures and non-zero exits together with the tool's own
+/// stderr, so no call site silently drops diagnostics. `launch_context`
+/// names the program in start-failure messages; `failure_label` prefixes
+/// exit-failure messages. When `stderr_tail_lines` is non-zero only the
+/// last N stderr lines are kept, so verbose logs still fit in a
+/// user-facing message.
+pub(crate) fn run_tool_output(
+    command: &mut Command,
+    launch_context: impl std::fmt::Display,
+    failure_label: &str,
+    stderr_tail_lines: usize,
+) -> Result<Vec<u8>, String> {
+    let output = command
+        .output()
+        .map_err(|error| format!("Could not start {launch_context}: {error}"))?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = if stderr_tail_lines == 0 {
+        stderr.trim().to_owned()
+    } else {
+        stderr.lines().rev().take(stderr_tail_lines)
+            .collect::<Vec<_>>().into_iter().rev()
+            .collect::<Vec<_>>().join(" | ")
+    };
+    if detail.is_empty() {
+        return Err(failure_label.to_owned());
+    }
+    Err(format!("{failure_label}: {detail}"))
+}
+
+/// Kill-on-drop wrapper around a spawned child process: guarantees the
+/// tool is killed and reaped even when the caller bails out early (a `?`
+/// between spawn and the normal wait), so a cancelled or failed job never
+/// leaves a zombie FFmpeg process behind. Kill and reap failures are
+/// reported on stderr instead of being silently ignored. `wait` and
+/// `try_wait` disarm the guard once the child has been reaped, so Drop
+/// never kills an already-exited process.
+pub(crate) struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    pub(crate) fn new(child: Child) -> Self { Self { child: Some(child) } }
+
+    /// Take the child's piped stdout, if any.
+    pub(crate) fn stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.as_mut().and_then(|child| child.stdout.take())
+    }
+
+    /// Take the child's piped stderr, if any.
+    pub(crate) fn stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.as_mut().and_then(|child| child.stderr.take())
+    }
+
+    /// Ask the child to terminate; the error is returned so the caller can
+    /// report a failed kill instead of ignoring it.
+    pub(crate) fn kill(&mut self) -> Result<(), std::io::Error> {
+        match self.child.as_mut() {
+            Some(child) => child.kill(),
+            None => Ok(()),
+        }
+    }
+
+    /// Probe the child's exit status without blocking; disarms the guard
+    /// once the child has exited and been reaped.
+    pub(crate) fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>, std::io::Error> {
+        let Some(child) = self.child.as_mut() else { return Ok(None); };
+        let status = child.try_wait()?;
+        if status.is_some() { self.child = None; }
+        Ok(status)
+    }
+
+    /// Wait for the child and reap it; disarms the guard on success.
+    pub(crate) fn wait(&mut self) -> Result<std::process::ExitStatus, std::io::Error> {
+        let Some(child) = self.child.as_mut() else {
+            return Err(std::io::Error::other("child process was already reaped"));
+        };
+        let status = child.wait();
+        if status.is_ok() { self.child = None; }
+        status
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let Some(child) = self.child.as_mut() else { return };
+        if let Err(error) = child.kill() {
+            eprintln!("Could not kill media tool process: {error}");
+        }
+        if let Err(error) = child.wait() {
+            eprintln!("Could not reap media tool process: {error}");
+        }
+    }
+}
+
+/// Test-only helper: a writable directory for fixture files. Uses the
+/// system temp dir when it accepts writes and falls back to a workspace
+/// local `target/scratch` directory otherwise, because some security
+/// suites block writes to %TEMP% by unsigned executables and fixture
+/// writes would otherwise fail with PermissionDenied.
+#[cfg(test)]
+pub(crate) fn test_temp_dir() -> PathBuf {
+    let system = std::env::temp_dir();
+    let probe = system.join(format!("rust-encoder-temp-probe-{}-{:?}",
+        std::process::id(), std::thread::current().id()));
+    if std::fs::write(&probe, b"probe").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        return system;
+    }
+    let fallback = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("scratch");
+    std::fs::create_dir_all(&fallback).expect("could not create workspace scratch dir");
+    fallback
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct MediaInfo {
@@ -82,13 +200,11 @@ fn parse_frame_rate(value: &str) -> Option<f64> {
 
 pub fn probe_file(binary: &Path, path: &Path) -> Result<MediaInfo, String> {
     if !path.is_file() { return Err("Input file does not exist".into()); }
-    let output = Command::new(binary)
-        .args(["-v", "error", "-show_format", "-show_streams", "-of", "json"])
-        .arg(path).output().map_err(|e| format!("Could not start {}: {e}", binary.display()))?;
-    if !output.status.success() {
-        return Err(format!("ffprobe: {}", String::from_utf8_lossy(&output.stderr).trim()));
-    }
-    parse_probe(&output.stdout)
+    let mut command = Command::new(binary);
+    command.args(["-v", "error", "-show_format", "-show_streams", "-of", "json"])
+        .arg(path);
+    let stdout = run_tool_output(&mut command, binary.display(), "ffprobe", 0)?;
+    parse_probe(&stdout)
 }
 
 fn parse_probe(data: &[u8]) -> Result<MediaInfo, String> {
@@ -153,20 +269,16 @@ pub fn thumbnail_file(ffmpeg: &Path, path: &Path) -> Result<Thumbnail, String> {
 pub fn thumbnail_file_at(ffmpeg: &Path, path: &Path, seek_seconds: f64) -> Result<Thumbnail, String> {
     if !seek_seconds.is_finite() || seek_seconds < 0.0 { return Err("Invalid thumbnail seek position".into()); }
     if !path.is_file() { return Err("Input file not found".into()); }
-    let output = Command::new(ffmpeg)
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-ss"])
+    let mut command = Command::new(ffmpeg);
+    command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-ss"])
         .arg(format!("{seek_seconds:.3}"))
         .arg("-i").arg(path)
         // BMP instead of PNG: the image2pipe BMP encoder ships in every FFmpeg
         // build (the auto-downloaded minimal builds lack PNG), and it is
         // lossless, so preview frames stay pixel-exact.
-        .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=640:-2", "-f", "image2pipe", "-vcodec", "bmp", "pipe:1"])
-        .output()
-        .map_err(|e| format!("Could not start preview generator: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("Preview unavailable: {}", String::from_utf8_lossy(&output.stderr).trim()));
-    }
-    let img = image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Bmp)
+        .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=640:-2", "-f", "image2pipe", "-vcodec", "bmp", "pipe:1"]);
+    let stdout = run_tool_output(&mut command, "preview generator", "Preview unavailable", 0)?;
+    let img = image::load_from_memory_with_format(&stdout, image::ImageFormat::Bmp)
         .map_err(|e| format!("Could not decode preview: {e}"))?.to_rgba8();
     let (width, height) = img.dimensions();
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
@@ -208,17 +320,13 @@ pub fn waveform_file(ffmpeg: &Path, path: &Path, tracks: usize) -> Result<Thumbn
         for lane in 0..lanes { filter.push_str(&format!("[w{lane}]")); }
         filter.push_str(&format!("vstack=inputs={lanes}"));
     }
-    let output = Command::new(ffmpeg)
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+    let mut command = Command::new(ffmpeg);
+    command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)
         .args(["-filter_complex", &filter,
-            "-frames:v", "1", "-f", "image2pipe", "-vcodec", "bmp", "pipe:1"])
-        .output()
-        .map_err(|e| format!("Could not start waveform generator: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("Waveform unavailable: {}", String::from_utf8_lossy(&output.stderr).trim()));
-    }
-    let img = image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Bmp)
+            "-frames:v", "1", "-f", "image2pipe", "-vcodec", "bmp", "pipe:1"]);
+    let stdout = run_tool_output(&mut command, "waveform generator", "Waveform unavailable", 0)?;
+    let img = image::load_from_memory_with_format(&stdout, image::ImageFormat::Bmp)
         .map_err(|e| format!("Cannot decode waveform: {e}"))?.to_rgba8();
     let (width, height) = img.dimensions();
     let expected_height = lane_height * lanes as u32;
@@ -241,16 +349,12 @@ pub fn waveform_async(id: u64, ffmpeg: PathBuf, path: PathBuf, tracks: usize,
 /// no audio or no video stream, so sync is not measurable.
 pub fn av_start_drift(ffprobe: &Path, path: &Path) -> Result<Option<f64>, String> {
     if !path.is_file() { return Err("Input file not found".into()); }
-    let output = Command::new(ffprobe)
-        .args(["-v", "error", "-show_entries",
+    let mut command = Command::new(ffprobe);
+    command.args(["-v", "error", "-show_entries",
             "stream=index,codec_type,start_time", "-of", "json"])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("Could not start FFprobe: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("Sync check unavailable: {}", String::from_utf8_lossy(&output.stderr).trim()));
-    }
-    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .arg(path);
+    let stdout = run_tool_output(&mut command, "FFprobe", "Sync check unavailable", 0)?;
+    let parsed: serde_json::Value = serde_json::from_slice(&stdout)
         .map_err(|e| format!("Cannot parse sync check output: {e}"))?;
     let mut video_start: Option<f64> = None;
     let mut audio_start: Option<f64> = None;
@@ -292,14 +396,23 @@ pub fn thumbnail_async(id: u64, seek_ms: u64, ffmpeg: PathBuf, path: PathBuf, se
 mod tests {
     use super::*;
     #[test]
-    fn parse_typical_ffprobe_json() {
+    fn test_temp_dir_is_writable() {
+        let dir = test_temp_dir();
+        let probe = dir.join(format!("rust-encoder-scratch-probe-{}-{:?}",
+            std::process::id(), std::thread::current().id()));
+        std::fs::write(&probe, b"x").expect("test temp dir must accept writes");
+        let _ = std::fs::remove_file(&probe);
+    }
+    #[test]
+    fn parse_typical_ffprobe_json() -> Result<(), String> {
         let json = br#"{"format":{"duration":"12.5"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"aac","channels":2}]}"#;
-        let info = parse_probe(json).unwrap();
+        let info = parse_probe(json)?;
         assert_eq!(info.duration_sec, Some(12.5));
         assert_eq!(info.width, Some(1920));
         assert_eq!(info.audio_codec.as_deref(), Some("aac"));
         assert_eq!(info.video_tracks.len(), 1);
         assert_eq!(info.audio_tracks.len(), 1);
+        Ok(())
     }
     #[test]
     fn frame_rate_parser_guards_zero_and_invalid_rates() {
@@ -310,8 +423,9 @@ mod tests {
         }
     }
     #[test]
-    fn missing_duration_is_valid() {
-        let info = parse_probe(br#"{"streams":[]}"#).unwrap();
+    fn missing_duration_is_valid() -> Result<(), String> {
+        let info = parse_probe(br#"{"streams":[]}"#)?;
         assert!(info.duration_sec.is_none());
+        Ok(())
     }
 }

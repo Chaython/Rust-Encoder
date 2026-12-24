@@ -1036,7 +1036,7 @@ impl EncoderApp {
             }
         }
         if matches!(self.dependency_state, DependencyState::Failed(_) | DependencyState::Ready { .. })
-            && ui.button("Recheck / install tools").clicked()
+            && shutter_theme::secondary_button(ui, "Recheck / install tools").clicked()
         {
             self.retry_dependencies();
         }
@@ -1377,15 +1377,15 @@ impl EncoderApp {
     /// the menu closes before any blocking file dialog opens.
     fn profile_menu(&mut self, ui: &mut egui::Ui) {
         let response = ui.menu_button("•••", |ui| {
-            if ui.button("Save profile…").clicked() {
+            if shutter_theme::secondary_button(ui, "Save profile…").clicked() {
                 ui.close();
                 self.save_profile();
             }
-            if ui.button("Load profile…").clicked() {
+            if shutter_theme::secondary_button(ui, "Load profile…").clicked() {
                 ui.close();
                 self.load_profile();
             }
-            if ui.button("Import Shutter preset…").clicked() {
+            if shutter_theme::secondary_button(ui, "Import Shutter preset…").clicked() {
                 ui.close();
                 self.import_shutter_preset();
             }
@@ -1393,7 +1393,7 @@ impl EncoderApp {
             if ui.checkbox(&mut self.settings.dark_theme, "Dark theme").changed() {
                 self.mark_settings_changed();
             }
-            if ui.button("Reset layout").on_hover_text("Restore default pane widths").clicked() {
+            if shutter_theme::secondary_button(ui, "Reset layout").on_hover_text("Restore default pane widths").clicked() {
                 ui.close();
                 self.settings.workspace_left_fraction = 0.21;
                 self.settings.workspace_right_fraction = 0.29;
@@ -1489,7 +1489,7 @@ impl EncoderApp {
             // yt-dlp download-to-queue: the URL goes straight into the queue
             // once the download lands in the output folder.
             ui.horizontal_wrapped(|ui| {
-                let go = ui.button("Download URL");
+                let go = shutter_theme::secondary_button(ui, "Download URL");
                 let field = ui.add(egui::TextEdit::singleline(&mut self.download_url)
                     .hint_text("https://… (yt-dlp)").desired_width(220.0));
                 let submitted = field.lost_focus()
@@ -1590,16 +1590,16 @@ impl EncoderApp {
                                     ui.add(egui::ProgressBar::new(fraction).desired_width(56.0));
                                 }
                                 if matches!(job.status, JobState::Failed(_))
-                                    && ui.small_button("↻").on_hover_text("Retry").clicked() {
+                                    && shutter_theme::secondary_small_button(ui, "↻").on_hover_text("Retry").clicked() {
                                     retry_id = Some(job.id);
                                 }
                                 if !matches!(job.status, JobState::Running | JobState::Cancelling | JobState::Analyzing)
-                                    && ui.small_button("×").on_hover_text("Remove").clicked() {
+                                    && shutter_theme::danger_small_button(ui, "×").on_hover_text("Remove").clicked() {
                                     remove_id = Some(job.id);
                                 }
                                 // Scripting aid: copy the exact command line.
                                 if matches!(job.status, JobState::Queued | JobState::Failed(_))
-                                    && ui.small_button("⌘").on_hover_text(
+                                    && shutter_theme::secondary_small_button(ui, "⌘").on_hover_text(
                                         "Copy the FFmpeg command for this job").clicked() {
                                     match encode::ffmpeg_command_string(&job.input, &job.options) {
                                         Ok(command) => {
@@ -1637,11 +1637,11 @@ impl EncoderApp {
                                 self.selected_job = Some(job.id);
                             }
                             ui.small(job.status.label());
-                            if matches!(job.status, JobState::Failed(_)) && ui.small_button("Retry").clicked() {
+                            if matches!(job.status, JobState::Failed(_)) && shutter_theme::secondary_small_button(ui, "Retry").clicked() {
                                 retry_id = Some(job.id);
                             }
                             if !matches!(job.status, JobState::Running | JobState::Cancelling | JobState::Analyzing)
-                                && ui.small_button("Remove").clicked()
+                                && shutter_theme::danger_small_button(ui, "Remove").clicked()
                             {
                                 remove_id = Some(job.id);
                             }
@@ -2237,14 +2237,14 @@ impl EncoderApp {
                     .on_hover_text("Loop playback within the marked range");
                 let step_enabled = info.video_codec.is_some() && duration.is_some();
                 if ui.add_enabled(step_enabled, egui::Button::new(
-                    egui::RichText::new("⏮").size(13.0)).min_size(icon_size)
+                    egui::RichText::new("⏮").size(13.0)).min_size(icon_size).corner_radius(shutter_theme::PILL_RADIUS as u8)
                 ).on_hover_text("Previous frame").clicked() {
                     let target = (self.preview_seconds - frame_step).max(0.0);
                     self.step_preview_frame(ui.ctx(), target - self.preview_seconds);
                     ui.ctx().request_repaint();
                 }
                 if ui.add_enabled(step_enabled, egui::Button::new(
-                    egui::RichText::new("⏭").size(13.0)).min_size(icon_size)
+                    egui::RichText::new("⏭").size(13.0)).min_size(icon_size).corner_radius(shutter_theme::PILL_RADIUS as u8)
                 ).on_hover_text("Next frame").clicked()
                     && let Some(total) = duration {
                     let target = (self.preview_seconds + frame_step).min(total);
@@ -2258,6 +2258,7 @@ impl EncoderApp {
                 if ui.add_enabled(playable || playing, egui::Button::new(
                     egui::RichText::new(if playing { "⏸" } else { "▶" }).size(13.0))
                     .min_size(icon_size)
+                    .corner_radius(shutter_theme::PILL_RADIUS as u8)
                 ).on_hover_text(play_tip).clicked()
                     && let Some(job) = self.jobs.iter().find(|j| Some(j.id) == self.selected_job)
                 {
@@ -2275,12 +2276,12 @@ impl EncoderApp {
                     }
                 }
                 if ui.add_enabled(live || paused, egui::Button::new(
-                    egui::RichText::new("■").size(13.0)).min_size(icon_size)
+                    egui::RichText::new("■").size(13.0)).min_size(icon_size).corner_radius(shutter_theme::PILL_RADIUS as u8)
                 ).on_hover_text("Stop playback").clicked() {
                     self.stop_native_video();
                 }
                 if ui.add_enabled(has_range, egui::Button::new(
-                    egui::RichText::new("✂").size(13.0)).min_size(icon_size)
+                    egui::RichText::new("✂").size(13.0)).min_size(icon_size).corner_radius(shutter_theme::PILL_RADIUS as u8)
                 ).on_hover_text("Queue the marked range as a separate cut").clicked()
                     && let Some((start, end)) = bounds {
                     if let Err(error) = self.queue_clip_ranges(&[(start, end)]) {
@@ -2294,6 +2295,7 @@ impl EncoderApp {
                 if ui.add(egui::Button::new(
                     egui::RichText::new(if muted { "✖" } else { "♪" }).size(13.0))
                     .min_size(icon_size)
+                    .corner_radius(shutter_theme::PILL_RADIUS as u8)
                 ).on_hover_text(if muted { "Unmute" } else { "Mute" }).clicked() {
                     self.toggle_transport_mute();
                 }
@@ -2388,7 +2390,7 @@ impl EncoderApp {
             ui.collapsing("External playback (optional FFplay)", |ui| {
                 let running = self.av_player.as_ref().is_some_and(
                     |p| p.job_id == self.selected_job.unwrap_or(0));
-                if ui.button(if running { "▶ Restart FFplay" } else { "▶ Open in FFplay" }).clicked()
+                if shutter_theme::secondary_button(ui, if running { "▶ Restart FFplay" } else { "▶ Open in FFplay" }).clicked()
                     && let Some(job) = self.jobs.iter().find(|j| Some(j.id) == self.selected_job)
                 {
                     let bounds = info.duration_sec.map(|duration| clip_bounds.unwrap_or_else(||
@@ -2401,7 +2403,7 @@ impl EncoderApp {
                     self.launch_av_preview(job.id, job.input.clone(), position,
                         bounds.map(|(_, finish)| finish));
                 }
-                if ui.add_enabled(running, egui::Button::new("■ Close FFplay")).clicked() {
+                if ui.add_enabled(running, egui::Button::new("■ Close FFplay").corner_radius(shutter_theme::PILL_RADIUS as u8)).clicked() {
                     self.av_player = None;
                 }
                 ui.small("FFplay is a separate optional executable. The main Play button uses FFmpeg.");
@@ -2416,7 +2418,7 @@ impl EncoderApp {
                 ui.small("Generating audio waveform…");
             }
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Check A/V sync").clicked()
+                if shutter_theme::secondary_button(ui, "Check A/V sync").clicked()
                     && let Some(job) = self.jobs.iter().find(|j| Some(j.id) == self.selected_job)
                 {
                     self.av_drift_for = Some(job.id);
@@ -2530,19 +2532,19 @@ impl EncoderApp {
                 // Frame stepping and the seconds readout moved into the compact
                 // transport strip above; this row keeps the range and 5-second jumps.
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("⏮ Start").on_hover_text("Seek to the start of the marked range").clicked() {
+                    if shutter_theme::secondary_button(ui, "⏮ Start").on_hover_text("Seek to the start of the marked range").clicked() {
                         self.seek_preview_to(start);
                         ui.ctx().request_repaint();
                     }
-                    if ui.button("−5s").on_hover_text("Back 5 seconds").clicked() {
+                    if shutter_theme::secondary_button(ui, "−5s").on_hover_text("Back 5 seconds").clicked() {
                         self.seek_preview_to((self.preview_seconds - 5.0).max(0.0));
                         ui.ctx().request_repaint();
                     }
-                    if ui.button("+5s").on_hover_text("Forward 5 seconds").clicked() {
+                    if shutter_theme::secondary_button(ui, "+5s").on_hover_text("Forward 5 seconds").clicked() {
                         self.seek_preview_to((self.preview_seconds + 5.0).min(duration));
                         ui.ctx().request_repaint();
                     }
-                    if ui.button("End ⏭").on_hover_text("Seek to the end of the marked range").clicked() {
+                    if shutter_theme::secondary_button(ui, "End ⏭").on_hover_text("Seek to the end of the marked range").clicked() {
                         self.seek_preview_to(end);
                         ui.ctx().request_repaint();
                     }
@@ -2550,7 +2552,7 @@ impl EncoderApp {
                 // Stop lives in the icon strip; the mark controls stay reachable
                 // as one compact secondary row under the timeline.
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Mark In").on_hover_text("Set start of retained clip at playhead").clicked() {
+                    if shutter_theme::secondary_button(ui, "Mark In").on_hover_text("Set start of retained clip at playhead").clicked() {
                         self.cut_undo = self.selected_job.map(|id|
                             (id, self.settings.start_seconds, self.settings.end_seconds));
                         self.settings.start_seconds = self.preview_seconds.min((duration - 0.001).max(0.0));
@@ -2560,7 +2562,7 @@ impl EncoderApp {
                         }
                         self.mark_settings_changed();
                     }
-                    if ui.button("Mark Out").on_hover_text("Set end of retained clip at playhead").clicked() {
+                    if shutter_theme::secondary_button(ui, "Mark Out").on_hover_text("Set end of retained clip at playhead").clicked() {
                         if self.preview_seconds - self.settings.start_seconds >= 0.001 {
                             self.cut_undo = self.selected_job.map(|id|
                                 (id, self.settings.start_seconds, self.settings.end_seconds));
@@ -2570,16 +2572,16 @@ impl EncoderApp {
                             self.notice = "Move at least 1 ms after the In point to mark Out.".into();
                         }
                     }
-                    if ui.button("Go In").on_hover_text("Seek to the In point").clicked() {
+                    if shutter_theme::secondary_button(ui, "Go In").on_hover_text("Seek to the In point").clicked() {
                         self.seek_preview_to(start);
                         ui.ctx().request_repaint();
                     }
-                    if ui.button("Go Out").on_hover_text("Seek to the Out point").clicked() {
+                    if shutter_theme::secondary_button(ui, "Go Out").on_hover_text("Seek to the Out point").clicked() {
                         self.seek_preview_to(end);
                         ui.ctx().request_repaint();
                     }
                     if ui.add_enabled(self.cut_undo.as_ref().is_some_and(|(id, _, _)|
-                        Some(*id) == self.selected_job), egui::Button::new("Undo marks")
+                        Some(*id) == self.selected_job), egui::Button::new("Undo marks").corner_radius(shutter_theme::PILL_RADIUS as u8)
                     ).on_hover_text("Restore the In/Out marks from before the last change").clicked() {
                         if let Some((_, before, after)) = self.cut_undo.take() {
                             self.settings.start_seconds = before;
@@ -2587,7 +2589,7 @@ impl EncoderApp {
                             self.mark_settings_changed();
                         }
                     }
-                    if ui.button("Clear In/Out").clicked() {
+                    if shutter_theme::danger_button(ui, "Clear In/Out").clicked() {
                         self.cut_undo = self.selected_job.map(|id|
                             (id, self.settings.start_seconds, self.settings.end_seconds));
                         self.settings.start_seconds = 0.0;
@@ -2597,13 +2599,13 @@ impl EncoderApp {
                     ui.small(format!("Keep: {:.3}–{:.3}s", start, end));
                 });
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Trim before playhead").on_hover_text("Discard everything before this point in the current trim").clicked() {
+                    if shutter_theme::secondary_button(ui, "Trim before playhead").on_hover_text("Discard everything before this point in the current trim").clicked() {
                         self.cut_undo = self.selected_job.map(|id|
                             (id, self.settings.start_seconds, self.settings.end_seconds));
                         self.settings.start_seconds = self.preview_seconds.min((end - 0.001).max(0.0));
                         self.mark_settings_changed();
                     }
-                    if ui.button("Trim after playhead").on_hover_text("Discard everything after this point in the current trim").clicked() {
+                    if shutter_theme::secondary_button(ui, "Trim after playhead").on_hover_text("Discard everything after this point in the current trim").clicked() {
                         if self.preview_seconds - start >= 0.001 {
                             self.cut_undo = self.selected_job.map(|id|
                                 (id, self.settings.start_seconds, self.settings.end_seconds));
@@ -2617,7 +2619,7 @@ impl EncoderApp {
                 ui.horizontal_wrapped(|ui| {
                     let has_marked_range = self.settings.end_seconds > self.settings.start_seconds;
                     if ui.add_enabled(has_marked_range,
-                        egui::Button::new("+ Queue selected cut")).on_hover_text(
+                        egui::Button::new("+ Queue selected cut").corner_radius(shutter_theme::PILL_RADIUS as u8)).on_hover_text(
                         "Export the marked range as a separate file; skip the original full-length queued export"
                     ).clicked() {
                         if let Err(error) = self.queue_clip_ranges(&[(start, end)]) {
@@ -2627,7 +2629,7 @@ impl EncoderApp {
                     let split = self.preview_seconds;
                     let splittable = split - start >= 0.001 && end - split >= 0.001;
                     if ui.add_enabled(splittable,
-                        egui::Button::new("✂ Split at playhead")).on_hover_text(
+                        egui::Button::new("✂ Split at playhead").corner_radius(shutter_theme::PILL_RADIUS as u8)).on_hover_text(
                         "Create two independently encoded queued clips; they are not joined"
                     ).clicked() {
                         if let Err(error) = self.queue_clip_ranges(&[(start, split), (split, end)]) {
@@ -2639,18 +2641,18 @@ impl EncoderApp {
                 ui.horizontal_wrapped(|ui| {
                     let has_marked_range = end - start >= 0.001;
                     if ui.add_enabled(has_marked_range,
-                        egui::Button::new("+ Add clip to EDL")).on_hover_text(
+                        egui::Button::new("+ Add clip to EDL").corner_radius(shutter_theme::PILL_RADIUS as u8)).on_hover_text(
                         "Add the marked range to the edit list for one merged export"
                     ).clicked() {
                         self.clip_edits.push((start, end));
                     }
-                    if !self.clip_edits.is_empty() && ui.button("Clear EDL").clicked() {
+                    if !self.clip_edits.is_empty() && shutter_theme::danger_button(ui, "Clear EDL").clicked() {
                         self.clip_edits.clear();
                     }
                     let merge_ready = !self.clip_edits.is_empty()
                         && (self.settings.preset.video() || self.settings.preset.audio_only());
                     if ui.add_enabled(merge_ready,
-                        egui::Button::new("Export EDL as one file")).on_hover_text(
+                        egui::Button::new("Export EDL as one file").corner_radius(shutter_theme::PILL_RADIUS as u8)).on_hover_text(
                         "Concatenate every listed clip into one re-encoded output"
                     ).clicked() {
                         let ranges = self.clip_edits.clone();
@@ -2662,7 +2664,7 @@ impl EncoderApp {
                     }
                     if !self.clip_edits.is_empty() {
                         ui.small(format!("EDL: {} clip(s)", self.clip_edits.len()));
-                        if ui.small_button("− remove last").clicked() {
+                        if shutter_theme::danger_small_button(ui, "− remove last").clicked() {
                             self.clip_edits.pop();
                         }
                     }
@@ -3262,7 +3264,7 @@ impl EncoderApp {
                                     });
                                 }
                             });
-                            if ui.button("Reset channel gains").clicked() {
+                            if shutter_theme::secondary_button(ui, "Reset channel gains").clicked() {
                                 self.settings.audio_channel_gains = [1.0; 8];
                                 self.settings.audio_swap_stereo = false;
                                 changed = true;
@@ -3412,14 +3414,14 @@ impl EncoderApp {
                     ui.label("Color management");
                     ui.horizontal_wrapped(|ui| {
                         ui.label("LUT file (.cube/.3dl)");
-                        if ui.button("Choose LUT…").clicked()
+                        if shutter_theme::secondary_button(ui, "Choose LUT…").clicked()
                             && let Some(path) = rfd::FileDialog::new()
                                 .add_filter("LUT", &["cube", "3dl", "dat"]).pick_file()
                         {
                             self.settings.lut_path = path.to_string_lossy().to_string();
                             changed = true;
                         }
-                        if ui.button("Remove LUT").clicked() {
+                        if shutter_theme::danger_button(ui, "Remove LUT").clicked() {
                             self.settings.lut_path.clear();
                             changed = true;
                         }
@@ -3468,14 +3470,14 @@ impl EncoderApp {
                     ui.separator();
                     ui.label("Watermark");
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Choose image…").clicked()
+                        if shutter_theme::secondary_button(ui, "Choose image…").clicked()
                             && let Some(path) = rfd::FileDialog::new()
                                 .add_filter("Image", &["png", "jpg", "jpeg", "webp"]).pick_file()
                         {
                             self.settings.watermark_path = path.to_string_lossy().to_string();
                             changed = true;
                         }
-                        if !self.settings.watermark_path.trim().is_empty() && ui.button("Remove watermark").clicked() {
+                        if !self.settings.watermark_path.trim().is_empty() && shutter_theme::danger_button(ui, "Remove watermark").clicked() {
                             self.settings.watermark_path.clear();
                             changed = true;
                         }
@@ -3507,7 +3509,7 @@ impl EncoderApp {
                                 &mut self.settings.watermark_opacity).range(1..=100)).changed();
                         });
                     }
-                    if ui.button("Reset color and restoration").clicked() {
+                    if shutter_theme::secondary_button(ui, "Reset color and restoration").clicked() {
                         self.settings.deinterlace = false; self.settings.denoise = false;
                         self.settings.sharpen = false;
                         self.settings.brightness = 0.0; self.settings.contrast = 1.0;
@@ -3516,7 +3518,7 @@ impl EncoderApp {
                     }
                 } else {
                     ui.small("Non-encoding operations preserve frames/streams or export directly; filters are disabled.");
-                    if ui.button("Reset video filters").clicked() {
+                    if shutter_theme::secondary_button(ui, "Reset video filters").clicked() {
                         self.settings.frame_rate = 0; self.settings.crop_width = 0; self.settings.crop_height = 0;
                         self.settings.crop_x = 0; self.settings.crop_y = 0;
                         self.settings.rotate_degrees = 0; self.settings.flip_horizontal = false;
@@ -3614,7 +3616,7 @@ impl EncoderApp {
                         ui.separator();
                         ui.label("Replace audio with an external file");
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button("Choose audio file…").clicked()
+                            if shutter_theme::secondary_button(ui, "Choose audio file…").clicked()
                                 && let Some(path) = rfd::FileDialog::new()
                                     .add_filter("Audio", &["wav", "mp3", "m4a", "aac", "flac",
                                         "ogg", "opus", "aiff", "wma"])
@@ -3623,7 +3625,7 @@ impl EncoderApp {
                                 self.settings.audio_replacement_path = path.to_string_lossy().to_string();
                                 changed = true;
                             }
-                            if ui.button("Keep source audio").clicked() {
+                            if shutter_theme::secondary_button(ui, "Keep source audio").clicked() {
                                 self.settings.audio_replacement_path.clear();
                                 changed = true;
                             }
@@ -3689,7 +3691,7 @@ impl EncoderApp {
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.label("External subtitle file");
-                        if ui.button("Choose subtitle…").clicked()
+                        if shutter_theme::secondary_button(ui, "Choose subtitle…").clicked()
                             && let Some(path) = rfd::FileDialog::new()
                                 .add_filter("Subtitles", &["srt", "ass", "vtt", "ssa", "sub"])
                                 .pick_file()
@@ -3697,7 +3699,7 @@ impl EncoderApp {
                             self.settings.external_subtitle_path = path.to_string_lossy().to_string();
                             changed = true;
                         }
-                        if ui.button("Use embedded").clicked() {
+                        if shutter_theme::secondary_button(ui, "Use embedded").clicked() {
                             self.settings.external_subtitle_path.clear();
                             changed = true;
                         }
@@ -3736,14 +3738,14 @@ impl EncoderApp {
                 if matches!(self.settings.preset, Preset::RemuxMkv) {
                     ui.label("Attach files (fonts and data)");
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Attach file…").clicked()
+                        if shutter_theme::secondary_button(ui, "Attach file…").clicked()
                             && let Some(path) = rfd::FileDialog::new().pick_file()
                             && self.settings.attachment_paths.len() < 16
                         {
                             self.settings.attachment_paths.push(path.to_string_lossy().to_string());
                             changed = true;
                         }
-                        if ui.button("Remove all attachments").clicked() {
+                        if shutter_theme::danger_button(ui, "Remove all attachments").clicked() {
                             self.settings.attachment_paths.clear();
                             changed = true;
                         }
@@ -3765,7 +3767,7 @@ impl EncoderApp {
                     ui.horizontal(|ui| {
                         if self.hardware_scanning {
                             ui.spinner(); ui.small("Testing hardware encoders…");
-                        } else if ui.button("Rescan hardware").clicked() {
+                        } else if shutter_theme::secondary_button(ui, "Rescan hardware").clicked() {
                             self.start_hardware_scan();
                         }
                     });
@@ -3835,13 +3837,13 @@ impl EncoderApp {
                 changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.output_dir)
                     .desired_width(ui.available_width())).changed();
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Browse…").clicked()
+                    if shutter_theme::secondary_button(ui, "Browse…").clicked()
                         && let Some(folder) = rfd::FileDialog::new().pick_folder()
                     {
                         self.settings.output_dir = folder.to_string_lossy().to_string();
                         changed = true;
                     }
-                    if ui.button("Same as source").clicked() {
+                    if shutter_theme::secondary_button(ui, "Same as source").clicked() {
                         self.settings.output_dir.clear();
                         changed = true;
                     }
@@ -3854,13 +3856,13 @@ impl EncoderApp {
                     changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.watch_folder_path)
                         .hint_text("/path/to/folder").desired_width(ui.available_width())).changed();
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Browse…").clicked()
+                        if shutter_theme::secondary_button(ui, "Browse…").clicked()
                             && let Some(folder) = rfd::FileDialog::new().pick_folder()
                         {
                             self.settings.watch_folder_path = folder.to_string_lossy().to_string();
                             changed = true;
                         }
-                        if ui.button("Stop watching").clicked() {
+                        if shutter_theme::secondary_button(ui, "Stop watching").clicked() {
                             self.settings.watch_folder_path.clear();
                             changed = true;
                         }

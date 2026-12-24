@@ -221,7 +221,12 @@ impl NativeAudioPreview {
             let result = loop {
                 let wait = match worker_child.lock() {
                     Ok(mut child) => {
-                        if worker_stop.load(Ordering::Acquire) { let _ = child.kill(); }
+                        if worker_stop.load(Ordering::Acquire)
+                            && let Err(error) = child.kill() {
+                            // A failed kill would keep this loop spinning;
+                            // report it instead of silently ignoring it.
+                            break Err(format!("Could not stop audio decoder: {error}"));
+                        }
                         child.try_wait()
                     }
                     Err(_) => break Err("Audio decoder process lock poisoned".into()),
@@ -257,7 +262,14 @@ impl NativeAudioPreview {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         self.sink.stop();
-        if let Ok(mut child) = self.child.lock() { let _ = child.kill(); }
+        match self.child.lock() {
+            Ok(mut child) => {
+                if let Err(error) = child.kill() {
+                    eprintln!("Could not stop audio decoder process: {error}");
+                }
+            }
+            Err(error) => eprintln!("Audio decoder process lock poisoned: {error}"),
+        }
     }
 }
 impl Drop for NativeAudioPreview {
@@ -268,8 +280,8 @@ impl Drop for NativeAudioPreview {
 mod tests {
     use super::*;
     #[test]
-    fn pcm_arguments_preserve_seek_selection_and_path() {
-        let path = std::env::temp_dir().join(format!("audio-preview-{}-🦀 &.mkv", std::process::id()));
+    fn pcm_arguments_preserve_seek_selection_and_path() -> Result<(), Box<dyn std::error::Error>> {
+        let path = crate::media::test_temp_dir().join(format!("audio-preview-{}-🦀 &.mkv", std::process::id()));
         std::fs::write(&path, b"fixture").unwrap();
         let args = audio_args(&path, 1.25, Some(3.25), 2).unwrap();
         assert!(args.windows(2).any(|a| a[0] == "-map" && a[1] == "0:a:2"));
@@ -277,11 +289,12 @@ mod tests {
         assert!(args.windows(2).any(|a| a[0] == "-t" && a[1] == "2.000"));
         assert_eq!(args.last().unwrap(), "pipe:1");
         assert!(args.iter().any(|a| a == path.as_os_str()));
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(path)?;
+        Ok(())
     }
     #[test]
-    fn mixed_audio_preview_uses_two_streams_and_checks_duplicates() {
-        let path = std::env::temp_dir().join(format!("audio-mix-preview-{}.mkv", std::process::id()));
+    fn mixed_audio_preview_uses_two_streams_and_checks_duplicates() -> Result<(), Box<dyn std::error::Error>> {
+        let path = crate::media::test_temp_dir().join(format!("audio-mix-preview-{}.mkv", std::process::id()));
         std::fs::write(&path, b"fixture").unwrap();
         let args = audio_args_with_mix(&path, 0.0, None, 0, Some(1)).unwrap();
         assert!(args.windows(2).any(|p| p[0] == "-filter_complex"
@@ -289,29 +302,32 @@ mod tests {
         assert!(args.windows(2).any(|p| p[0] == "-map" && p[1] == "[mixed_audio]"));
         assert!(audio_args_with_mix(&path, 0.0, None, 1, Some(1)).is_err());
         assert!(audio_args_with_mix(&path, 0.0, None, 0, Some(32)).is_err());
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(path)?;
+        Ok(())
     }
     #[test]
-    fn extra_audio_tracks_are_mixed_in_preview_without_duplicates() {
-        let path = std::env::temp_dir().join(format!("multitrack-preview-{}.mkv", std::process::id()));
+    fn extra_audio_tracks_are_mixed_in_preview_without_duplicates() -> Result<(), Box<dyn std::error::Error>> {
+        let path = crate::media::test_temp_dir().join(format!("multitrack-preview-{}.mkv", std::process::id()));
         std::fs::write(&path, b"fixture").unwrap();
         let args = audio_args_with_extra_mix(&path, 0.0, None, 0, Some(1), &[2, 3]).unwrap();
         assert!(args.windows(2).any(|p| p[0] == "-filter_complex"
             && p[1].to_string_lossy().contains("[0:a:0][0:a:1][0:a:2][0:a:3]amix=inputs=4")));
         assert!(audio_args_with_extra_mix(&path, 0.0, None, 0, Some(1), &[2, 2]).is_err());
         assert!(audio_args_with_extra_mix(&path, 0.0, None, 0, None, &[2]).is_err());
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(path)?;
+        Ok(())
     }
     #[test]
-    fn pcm_validation_rejects_invalid_offsets() {
-        let path = std::env::temp_dir().join(format!("audio-preview-{}.mkv", std::process::id()));
+    fn pcm_validation_rejects_invalid_offsets() -> Result<(), Box<dyn std::error::Error>> {
+        let path = crate::media::test_temp_dir().join(format!("audio-preview-{}.mkv", std::process::id()));
         std::fs::write(&path, b"fixture").unwrap();
         for seek in [f64::NAN, f64::INFINITY, -0.1] {
             assert!(audio_args(&path, seek, None, 0).is_err());
         }
         assert!(audio_args(&path, 1.0, Some(0.5), 0).is_err());
         assert!(audio_args(&path, 1.0, None, 32).is_err());
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(path)?;
+        Ok(())
     }
     #[test]
     fn final_short_pcm_block_is_not_lost() {

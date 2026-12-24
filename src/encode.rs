@@ -1,4 +1,4 @@
-use crate::{media::MediaInfo, model::{AudioCodec, ColorSignal, EncodeOptions, HardwareEncoder, Preset}};
+use crate::{media::{ChildGuard, MediaInfo, run_tool_output}, model::{AudioCodec, ColorSignal, EncodeOptions, HardwareEncoder, Preset}};
 use crossbeam_channel::Sender;
 use std::{
     collections::VecDeque, ffi::OsString, fs::{self, File, OpenOptions}, io::{BufRead, BufReader, Write},
@@ -1754,7 +1754,7 @@ pub fn build_args_with_loudness(
                     o.video_grain_amount / 5));
             }
             if o.video_deflicker_amount > 0 {
-                let frames = (128 * o.video_deflicker_amount as u32 + 99) / 100 + 1;
+                let frames = (128 * o.video_deflicker_amount as u32).div_ceil(100) + 1;
                 video_filters.push(format!("deflicker=s={frames}"));
             }
             if o.crop_width > 0 {
@@ -2060,7 +2060,7 @@ fn parse_timestamp(value: &str) -> Option<f64> {
     let hours = segments[0].parse::<u64>().ok()?;
     let minutes = segments[1].parse::<u64>().ok()?;
     let seconds = segments[2].parse::<f64>().ok()?;
-    (minutes < 60 && seconds.is_finite() && seconds >= 0.0 && seconds < 60.0)
+    (minutes < 60 && seconds.is_finite() && (0.0..60.0).contains(&seconds))
         .then_some(hours as f64 * 3600.0 + minutes as f64 * 60.0 + seconds)
 }
 
@@ -2292,7 +2292,8 @@ fn run_sequence_job(
     let output = output_path(input, options)?;
     let args = build_args(input, &output, options)?;
     let _ = tx.send(Event::Started { id, output: output.clone() });
-    run_ffmpeg_command(id, &options.ffmpeg, &args, tx, cancelled, 64, 1, true, None)?;
+    run_ffmpeg_command(id, &options.ffmpeg, &args, tx, cancelled,
+        PassSpec { pass: 1, two_pass: true, report_lines: 64 }, None)?;
     if cancelled.load(Ordering::SeqCst) { return Err("Cancelled".into()); }
     let _ = tx.send(Event::Completed { id, output });
     Ok(())
@@ -2330,20 +2331,12 @@ pub fn start_download(
         let Ok(args) = download_args(&url, &output_dir, id) else {
             return fail("Invalid download URL".into());
         };
-        let output = std::process::Command::new(&tool)
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .output();
-        let output = match output {
-            Ok(output) => output,
-            Err(error) => return fail(format!("Could not run yt-dlp: {error}")),
-        };
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let tail: String = stderr.lines().rev().take(3).collect::<Vec<_>>().into_iter()
-                .rev().collect::<Vec<_>>().join(" | ");
-            let tail = if tail.is_empty() { "yt-dlp failed".into() } else { tail };
-            return fail(format!("yt-dlp failed: {tail}"));
+        let mut command = Command::new(&tool);
+        command.args(&args).stdin(Stdio::null());
+        // Keep only the last three stderr lines: yt-dlp logs are verbose
+        // and the event message must stay readable.
+        if let Err(error) = run_tool_output(&mut command, "yt-dlp", "yt-dlp failed", 3) {
+            return fail(error);
         }
         // The unique template makes the produced file easy to find even
         // when the extension is unknown before the download.
@@ -2367,7 +2360,7 @@ fn run_attachment_job(
     let output = attachment_output_dir(input, options)?;
     let _ = tx.send(Event::Started { id, output: output.clone() });
     run_ffmpeg_command(id, &options.ffmpeg, &args, tx,
-        cancelled, 64, 1, false, Some(&output))?;
+        cancelled, PassSpec { pass: 1, two_pass: false, report_lines: 64 }, Some(&output))?;
     if cancelled.load(Ordering::SeqCst) {
         let _ = fs::remove_dir_all(&output);
         return Err("Cancelled".into());
@@ -2387,23 +2380,34 @@ fn run_attachment_job(
     Ok(())
 }
 
+/// Which pass of an encode this run represents, and how many of its stderr
+/// lines to keep for diagnostics.
+struct PassSpec {
+    pass: u8,
+    two_pass: bool,
+    report_lines: usize,
+}
+
 /// One FFmpeg pass. Both stdout progress and stderr diagnostics are drained
 /// concurrently, so noisy encoder logs cannot deadlock on a full pipe.
 fn run_ffmpeg_command(
     id: u64, ffmpeg: &Path, args: &[OsString], tx: &Sender<Event>,
-    cancelled: &AtomicBool, report_lines: usize, pass: u8, two_pass: bool,
+    cancelled: &AtomicBool, spec: PassSpec,
     working_directory: Option<&Path>,
 ) -> Result<Vec<String>, String> {
+    let PassSpec { pass, two_pass, report_lines } = spec;
     let executable = if ffmpeg.is_file() {
         fs::canonicalize(ffmpeg).unwrap_or_else(|_| ffmpeg.to_owned())
     } else { ffmpeg.to_owned() };
     let mut command = Command::new(&executable);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(directory) = working_directory { command.current_dir(directory); }
-    let mut child = command.spawn().map_err(|error|
-        format!("Cannot launch {}: {error}", executable.display()))?;
+    // The guard kills and reaps the child on any early exit (including the
+    // `?` below), so a failed or cancelled job never leaves a zombie FFmpeg.
+    let mut child = ChildGuard::new(command.spawn().map_err(|error|
+        format!("Cannot launch {}: {error}", executable.display()))?);
     let (progress_tx, progress_rx) = crossbeam_channel::unbounded::<String>();
-    let stdout = child.stdout.take().ok_or("Cannot capture FFmpeg progress")?;
+    let stdout = child.stdout().ok_or("Cannot capture FFmpeg progress")?;
     let reader_handle = thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
             match line {
@@ -2412,7 +2416,7 @@ fn run_ffmpeg_command(
             }
         }
     });
-    let stderr = child.stderr.take().ok_or("Cannot capture FFmpeg diagnostics")?;
+    let stderr = child.stderr().ok_or("Cannot capture FFmpeg diagnostics")?;
     let errors = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(64)));
     let sink = Arc::clone(&errors);
     let stderr_handle = thread::spawn(move || {
@@ -2431,7 +2435,9 @@ fn run_ffmpeg_command(
     let mut progress = ProgressFields::default();
     let (status, was_cancelled) = loop {
         if cancelled.load(Ordering::SeqCst) {
-            let _ = child.kill();
+            if let Err(error) = child.kill() {
+                eprintln!("Could not kill cancelled FFmpeg: {error}");
+            }
             let status = child.wait().map_err(|e| format!("Cannot reap cancelled FFmpeg: {e}"))?;
             break (status, true);
         }
@@ -2448,8 +2454,7 @@ fn run_ffmpeg_command(
             Ok(Some(status)) => break (status, false),
             Ok(None) => {},
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                // The guard kills and reaps the child when it drops here.
                 return Err(format!("Cannot wait for FFmpeg: {error}"));
             }
         }
@@ -2496,7 +2501,7 @@ fn run_job(
         let measurement = if options.two_pass_audio && options.normalize_audio {
             let measure_args = build_loudness_measure_args(input, options)?;
             let lines = run_ffmpeg_command(id, &options.ffmpeg, &measure_args, tx,
-                cancelled, 4096, 1, true, None)?;
+                cancelled, PassSpec { pass: 1, two_pass: true, report_lines: 4096 }, None)?;
             if cancelled.load(Ordering::SeqCst) { return Err("Cancelled".into()); }
             Some(parse_loudness_measure(&lines)?)
         } else { None };
@@ -2507,7 +2512,7 @@ fn run_job(
             let second = build_two_pass_args_with_loudness(
                 input, temp, options, 2, &prefix, measurement.as_ref())?;
             run_ffmpeg_command(id, &options.ffmpeg, &first, tx,
-                cancelled, report_lines, 1, true, Some(&stats.0))?;
+                cancelled, PassSpec { pass: 1, two_pass: true, report_lines }, Some(&stats.0))?;
             if cancelled.load(Ordering::SeqCst) { return Err("Cancelled".into()); }
             if options.preset == Preset::H265 {
                 let stats_path = stats.0.join("encode.stats");
@@ -2519,11 +2524,11 @@ fn run_job(
                 }
             }
             run_ffmpeg_command(id, &options.ffmpeg, &second, tx,
-                cancelled, report_lines, 2, true, Some(&stats.0))
+                cancelled, PassSpec { pass: 2, two_pass: true, report_lines }, Some(&stats.0))
         } else {
             let final_args = build_args_with_loudness(input, temp, options, measurement.as_ref())?;
             run_ffmpeg_command(id, &options.ffmpeg, &final_args, tx,
-                cancelled, report_lines, 1, false, None)
+                cancelled, PassSpec { pass: 1, two_pass: false, report_lines }, None)
         }
     })();
     let diagnostics = match execute {
@@ -2620,7 +2625,7 @@ mod tests {
     }
     #[test]
     fn output_names_do_not_overwrite_input() {
-        let tmp = std::env::temp_dir();
+        let tmp = crate::media::test_temp_dir();
         let mut o = options(Preset::H264);
         o.output_dir = Some(tmp.clone());
         let path = output_path(&tmp.join("sample.mp4"), &o).unwrap();
@@ -2632,7 +2637,7 @@ mod tests {
         // Preset::Rewrap (the generalized Shutter function) and the legacy
         // Preset::RemuxMkv both write Matroska; their output tags must stay
         // distinct so two jobs on one input cannot overwrite each other.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-rewrap-tags-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
@@ -2651,7 +2656,7 @@ mod tests {
     }
     #[test]
     fn dropping_reservation_cleans_partial_without_touching_final_output() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-temp-drop-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let output = dir.join("movie.mp4");
@@ -2668,7 +2673,7 @@ mod tests {
     }
     #[test]
     fn temporary_output_reservations_are_exclusive() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-reservation-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let output = dir.join("movie.mp4");
@@ -2686,7 +2691,7 @@ mod tests {
     #[test]
     fn dangling_symlink_temporary_name_is_not_reused() {
         use std::os::unix::fs::symlink;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-temp-link-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let output = dir.join("movie.mp4");
@@ -2703,7 +2708,7 @@ mod tests {
     #[test]
     fn dangling_symlink_output_name_is_not_reused() {
         use std::os::unix::fs::symlink;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-dangling-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
@@ -2719,7 +2724,7 @@ mod tests {
     }
     #[test]
     fn output_collision_at_finalization_preserves_both_files() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-collision-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
@@ -2741,7 +2746,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hard_linked_output_cannot_alias_input() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-hardlink-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
@@ -2755,7 +2760,7 @@ mod tests {
     }
     #[test]
     fn existing_output_alias_cannot_replace_input() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-alias-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mp4");
@@ -2767,7 +2772,7 @@ mod tests {
     }
     #[test]
     fn existing_unrelated_temporary_output_is_rejected() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-existing-temp-{}-{:?}",
             std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
@@ -2783,7 +2788,7 @@ mod tests {
     #[test]
     fn dangling_symlink_temporary_output_is_rejected() {
         use std::os::unix::fs::symlink;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-existing-link-{}-{:?}",
             std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
@@ -2796,18 +2801,19 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    fn args_do_not_require_shell_interpolation() {
-        let tmp = std::env::temp_dir().join(format!("encoder-test-{}-{}.mp4", std::process::id(), "special &;$'"));
+    fn args_do_not_require_shell_interpolation() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = crate::media::test_temp_dir().join(format!("encoder-test-{}-{}.mp4", std::process::id(), "special &;$'"));
         std::fs::write(&tmp, b"not video").unwrap();
         let out = tmp.with_extension("mkv");
         let a = build_args(&tmp, &out, &options(Preset::RemuxMkv)).unwrap();
         assert!(a.iter().any(|v| v.as_os_str() == tmp.as_os_str()));
         assert!(!a.iter().any(|v| v.to_string_lossy() == "sh"));
-        std::fs::remove_file(tmp).unwrap();
+        std::fs::remove_file(tmp)?;
+        Ok(())
     }
     #[test]
-    fn all_presets_create_non_shell_commands() {
-        let input = std::env::temp_dir().join(format!("rust-encoder-fixture-{}.mkv", std::process::id()));
+    fn all_presets_create_non_shell_commands() -> Result<(), Box<dyn std::error::Error>> {
+        let input = crate::media::test_temp_dir().join(format!("rust-encoder-fixture-{}.mkv", std::process::id()));
         std::fs::write(&input, b"test").unwrap();
         for preset in Preset::ALL {
             if preset == Preset::ExtractAttachments {
@@ -2837,16 +2843,17 @@ mod tests {
                 // Sequence exports are frame dumps without audio.
                 o.audio_stream = -2;
             }
-            let args = build_args(&input, &std::env::temp_dir().join(format!("rust-encoder-test-output-{preset:?}.{}", preset.extension())), &o).unwrap();
+            let args = build_args(&input, &crate::media::test_temp_dir().join(format!("rust-encoder-test-output-{preset:?}.{}", preset.extension())), &o).unwrap();
             assert!(args.iter().any(|a| a.as_os_str() == input.as_os_str()), "{preset:?}");
             assert!(!args.is_empty(), "{preset:?}");
         }
         let _ = std::fs::remove_file(input.with_file_name("rust-encoder-replacement.wav"));
-        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(input)?;
+        Ok(())
     }
     #[test]
-    fn filter_chain_tracks_selected_streams() {
-        let input = std::env::temp_dir().join(format!("rust-encoder-filter-{}.mkv", std::process::id()));
+    fn filter_chain_tracks_selected_streams() -> Result<(), Box<dyn std::error::Error>> {
+        let input = crate::media::test_temp_dir().join(format!("rust-encoder-filter-{}.mkv", std::process::id()));
         std::fs::write(&input, b"test").unwrap();
         let mut o = options(Preset::H264);
         o.crop_width = 640; o.crop_height = 360; o.rotate_degrees = 90;
@@ -2858,11 +2865,12 @@ mod tests {
         assert!(text.contains(&"0:s:0".to_owned()));
         assert!(text.iter().any(|x| x.contains("crop=640:360:0:0,transpose=clock,fps=30")));
         assert!(!text.iter().any(|x| x == "-c:a"));
-        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(input)?;
+        Ok(())
     }
     #[test]
-    fn advanced_filters_generate_single_video_and_audio_chains() {
-        let path = std::env::temp_dir().join(format!("rust-encoder-adv-{}.mkv", std::process::id()));
+    fn advanced_filters_generate_single_video_and_audio_chains() -> Result<(), Box<dyn std::error::Error>> {
+        let path = crate::media::test_temp_dir().join(format!("rust-encoder-adv-{}.mkv", std::process::id()));
         std::fs::write(&path, b"test").unwrap();
         let mut o = options(Preset::H264);
         o.deinterlace = true; o.denoise = true; o.sharpen = true;
@@ -2878,7 +2886,8 @@ mod tests {
         assert!(a.iter().any(|a| a == "volume=-3.00dB,loudnorm=I=-16:TP=-1.5:LRA=11"));
         assert!(a.windows(2).any(|a| a[0] == "-ac" && a[1] == "2"));
         assert!(a.windows(2).any(|a| a[0] == "-ar" && a[1] == "48000"));
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(path)?;
+        Ok(())
     }
     #[test]
     fn incompatible_processing_fails_closed() {
@@ -2911,8 +2920,8 @@ mod tests {
         }
     }
     #[test]
-    fn bitrate_speed_and_gop_controls_generate_valid_ffmpeg_options() {
-        let input = std::env::temp_dir().join(format!("encoder-bitrate-{}.mkv", std::process::id()));
+    fn bitrate_speed_and_gop_controls_generate_valid_ffmpeg_options() -> Result<(), Box<dyn std::error::Error>> {
+        let input = crate::media::test_temp_dir().join(format!("encoder-bitrate-{}.mkv", std::process::id()));
         std::fs::write(&input, b"fixture").unwrap();
         let mut o = options(Preset::H264);
         o.use_video_bitrate = true; o.video_bitrate_kbps = 2400;
@@ -2930,12 +2939,13 @@ mod tests {
         assert!(validate_options(&o).is_err());
         o.max_video_bitrate_kbps = 0; o.video_bitrate_kbps = 0;
         assert!(validate_options(&o).is_err());
-        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(input)?;
+        Ok(())
     }
 
     #[test]
-    fn two_pass_commands_are_safe_and_isolated() {
-        let input = std::env::temp_dir().join(format!("two-pass-{}.mkv", std::process::id()));
+    fn two_pass_commands_are_safe_and_isolated() -> Result<(), Box<dyn std::error::Error>> {
+        let input = crate::media::test_temp_dir().join(format!("two-pass-{}.mkv", std::process::id()));
         std::fs::write(&input, b"fixture").unwrap();
         let mut o = options(Preset::H264);
         o.use_video_bitrate = true;
@@ -2966,12 +2976,13 @@ mod tests {
         let path = dir.0.clone();
         drop(dir);
         assert!(!path.exists());
-        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(input)?;
+        Ok(())
     }
 
     #[test]
-    fn ten_bit_and_hdr_tags_are_explicit_and_codec_scoped() {
-        let input = std::env::temp_dir().join(format!("encoder-color-{}.mkv", std::process::id()));
+    fn ten_bit_and_hdr_tags_are_explicit_and_codec_scoped() -> Result<(), Box<dyn std::error::Error>> {
+        let input = crate::media::test_temp_dir().join(format!("encoder-color-{}.mkv", std::process::id()));
         std::fs::write(&input, b"test").unwrap();
         let mut settings = options(Preset::Av1);
         settings.output_bit_depth = 10;
@@ -2992,7 +3003,8 @@ mod tests {
             && p[1] == "colorprim=9:transfer=16:colormatrix=9"));
         settings.hardware_encoder = HardwareEncoder::Nvenc;
         assert!(validate_options(&settings).is_err());
-        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(input)?;
+        Ok(())
     }
 
     #[test]
@@ -3005,7 +3017,7 @@ mod tests {
     }
     #[test]
     fn amf_speed_selector_maps_to_native_quality_presets() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-amf-speed-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.mkv");
@@ -3024,7 +3036,7 @@ mod tests {
 
     #[test]
     fn nvenc_speed_selector_maps_to_native_presets() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-nvenc-speed-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.mkv");
@@ -3041,7 +3053,7 @@ mod tests {
 
     #[test]
     fn nvenc_target_bitrate_explicitly_uses_vbr() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-nvenc-vbr-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.mkv");
@@ -3059,7 +3071,7 @@ mod tests {
 
     #[test]
     fn four_shutter_video_effects_translate_to_verified_ffmpeg_filters() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-shutter-effects-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-shutter-effects-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3089,7 +3101,7 @@ mod tests {
 
     #[test]
     fn limiter_converts_filter_depth_before_clipping() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-limiter-depth-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-limiter-depth-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3108,7 +3120,7 @@ mod tests {
 
     #[test]
     fn video_limiter_emits_legal_levels_for_output_depth() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-limiter-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-limiter-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3127,7 +3139,7 @@ mod tests {
     }
     #[test]
     fn graphic_equalizer_combines_bands_and_rejects_invalid_gain() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-graphic-eq-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-graphic-eq-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.wav");
         fs::write(&input, b"fixture").unwrap();
@@ -3143,7 +3155,7 @@ mod tests {
     }
     #[test]
     fn parametrized_equalizer_emits_filter_and_rejects_invalid_settings() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-param-eq-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-param-eq-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.wav");
         fs::write(&input, b"fixture").unwrap();
@@ -3162,7 +3174,7 @@ mod tests {
     }
     #[test]
     fn highpass_lowpass_filters_are_validated_and_encoded() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-eq-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-eq-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.wav");
         fs::write(&input, b"fixture").unwrap();
@@ -3180,7 +3192,7 @@ mod tests {
     }
     #[test]
     fn mix_multiple_tracks_builds_shared_graph_and_rejects_duplicates() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-eight-track-mix-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-eight-track-mix-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3209,7 +3221,7 @@ mod tests {
 
     #[test]
     fn selected_audio_tracks_mix_once_and_keep_effects_on_the_mixed_output() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-mix-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-mix-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3260,7 +3272,7 @@ mod tests {
 
     #[test]
     fn audio_offsets_generate_delay_or_trim_filters() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-offset-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-offset-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3286,7 +3298,7 @@ mod tests {
     }
     #[test]
     fn loudness_target_reaches_ffmpeg_without_silent_substitution() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-lufs-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-lufs-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3302,7 +3314,7 @@ mod tests {
     }
     #[test]
     fn fractional_fps_uses_exact_rational_ffmpeg_filter() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-rational-fps-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-rational-fps-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3318,7 +3330,7 @@ mod tests {
     }
     #[test]
     fn fade_filters_generate_exact_ffmpeg_arguments() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-fades-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
@@ -3341,7 +3353,7 @@ mod tests {
 
     #[test]
     fn fade_outs_are_relative_to_selected_trim_duration() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-fade-out-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-fade-out-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3363,7 +3375,7 @@ mod tests {
 
     #[test]
     fn hardware_quality_modes_emit_backend_specific_arguments() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-hw-quality-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.mkv");
@@ -3410,7 +3422,7 @@ mod tests {
     }
     #[test]
     fn vp9_profile_two_is_used_for_ten_bit_encoding() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::media::test_temp_dir().join(format!(
             "rust-encoder-vp9-10bit-{}-{:?}",
             std::process::id(), std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
@@ -3435,7 +3447,7 @@ mod tests {
 
     #[test]
     fn hdr_to_sdr_builds_tonemap_chain_with_input_overrides() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-hdr-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-hdr-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("hdr source.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3493,7 +3505,7 @@ mod tests {
 
     #[test]
     fn color_space_conversion_and_lut_build_exact_filters() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-conv-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-conv-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
         let lut = dir.join("grade.cube");
@@ -3552,7 +3564,7 @@ mod tests {
 
     #[test]
     fn hdr_mastering_extends_x265_params_with_display_metadata() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-master-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-master-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3598,7 +3610,7 @@ mod tests {
 
     #[test]
     fn subtitle_burn_in_builds_escaped_track_filter() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-burn-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-burn-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("movie source.mkv");
         let external = dir.join("captions: we'ird, [na].srt");
@@ -3654,7 +3666,7 @@ mod tests {
 
     #[test]
     fn external_subtitles_mux_with_replacement_and_tagging() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-extsub-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-extsub-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
         let external = dir.join("captions.srt");
@@ -3697,7 +3709,7 @@ mod tests {
 
     #[test]
     fn mkv_rewrap_attaches_files_and_extraction_runs_folder_jobs() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-attach-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-attach-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
         let font = dir.join("Title Font.ttf");
@@ -3739,7 +3751,7 @@ mod tests {
 
     #[test]
     fn channel_extracts_one_mono_channel_per_job() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-split-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-split-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3777,7 +3789,7 @@ mod tests {
 
     #[test]
     fn per_channel_remix_builds_exact_pan_filters() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-remix-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-remix-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3839,7 +3851,7 @@ mod tests {
 
     #[test]
     fn audio_replacement_maps_second_input_stream() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-replace-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-replace-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
         let replacement = dir.join("voice.wav");
@@ -3876,7 +3888,7 @@ mod tests {
 
     #[test]
     fn measured_loudnorm_uses_pass_one_values() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-measure-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-measure-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -3983,7 +3995,7 @@ mod tests {
 
     #[test]
     fn ffmpeg_command_string_quotes_shell_tokens() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-cmd-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-cmd-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("my clip's file.mp4");
         fs::write(&input, b"fixture").unwrap();
@@ -4006,7 +4018,7 @@ mod tests {
 
     #[test]
     fn image_sequence_export_and_import_build_exact_args() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-imgseq-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-imgseq-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mp4");
         fs::write(&input, b"fixture").unwrap();
@@ -4087,7 +4099,7 @@ mod tests {
 
     #[test]
     fn detection_thresholds_build_exact_filters() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-detect-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-detect-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -4136,7 +4148,7 @@ mod tests {
 
     #[test]
     fn frame_interpolation_and_rate_mode_build_exact_args() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-finterp-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-finterp-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mp4");
         fs::write(&input, b"fixture").unwrap();
@@ -4198,7 +4210,7 @@ mod tests {
 
     #[test]
     fn watermark_builds_overlay_graph_with_scaling_and_positions() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-wm-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-wm-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mp4");
         let mark = dir.join("mark's:logo.png");
@@ -4280,7 +4292,7 @@ mod tests {
 
     #[test]
     fn mov_rewrap_and_track_metadata_tags() {
-        let dir = std::env::temp_dir().join(format!("rust-encoder-mov-{}", std::process::id()));
+        let dir = crate::media::test_temp_dir().join(format!("rust-encoder-mov-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("source.mkv");
         fs::write(&input, b"fixture").unwrap();
@@ -4317,7 +4329,7 @@ mod tests {
 
     #[test]
     fn merged_clip_ranges_build_concat_graph_and_validation() {
-    let dir = std::env::temp_dir().join(format!("rust-encoder-mcut-{}", std::process::id()));
+    let dir = crate::media::test_temp_dir().join(format!("rust-encoder-mcut-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let input = dir.join("source.mkv");
     fs::write(&input, b"fixture").unwrap();
@@ -4397,7 +4409,7 @@ mod tests {
 
 #[test]
 fn catalog_video_presets_emit_verified_ffmpeg_encoders() {
-    let dir = std::env::temp_dir().join(format!("rust-encoder-catalog-{}", std::process::id()));
+    let dir = crate::media::test_temp_dir().join(format!("rust-encoder-catalog-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let input = dir.join("source.mkv");
     fs::write(&input, b"fixture").unwrap();
@@ -4452,7 +4464,7 @@ fn catalog_video_presets_emit_verified_ffmpeg_encoders() {
 
 #[test]
 fn catalog_audio_presets_emit_verified_encoders() {
-    let dir = std::env::temp_dir().join(format!("rust-encoder-audio-cat-{}", std::process::id()));
+    let dir = crate::media::test_temp_dir().join(format!("rust-encoder-audio-cat-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let input = dir.join("source.mkv");
     fs::write(&input, b"fixture").unwrap();
@@ -4485,7 +4497,7 @@ fn catalog_audio_presets_emit_verified_encoders() {
 
 #[test]
 fn audio_codec_override_selects_encoder_and_container_default() {
-    let dir = std::env::temp_dir().join(format!("rust-encoder-acodec-{}", std::process::id()));
+    let dir = crate::media::test_temp_dir().join(format!("rust-encoder-acodec-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let input = dir.join("source.mkv");
     fs::write(&input, b"fixture").unwrap();
@@ -4522,7 +4534,7 @@ fn audio_codec_override_selects_encoder_and_container_default() {
 
 #[test]
 fn stream_copy_functions_build_copy_commands() {
-    let dir = std::env::temp_dir().join(format!("rust-encoder-copyfn-{}", std::process::id()));
+    let dir = crate::media::test_temp_dir().join(format!("rust-encoder-copyfn-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let input = dir.join("source.mkv");
     fs::write(&input, b"fixture").unwrap();
@@ -4564,7 +4576,7 @@ fn stream_copy_functions_build_copy_commands() {
 
 #[test]
 fn cut_builds_stream_copy_command_with_trim() {
-    let dir = std::env::temp_dir().join(format!("rust-encoder-cut-{:?}", std::thread::current().id()));
+    let dir = crate::media::test_temp_dir().join(format!("rust-encoder-cut-{:?}", std::thread::current().id()));
     fs::create_dir_all(&dir).unwrap();
     let input = dir.join("source.mkv");
     fs::write(&input, b"fixture").unwrap();
@@ -4622,7 +4634,7 @@ fn cut_rejects_processing_options() {
 
 #[test]
 fn cut_output_path_and_tag_differ_from_rewrap() {
-    let dir = std::env::temp_dir().join(format!("rust-encoder-cut-tags-{:?}", std::thread::current().id()));
+    let dir = crate::media::test_temp_dir().join(format!("rust-encoder-cut-tags-{:?}", std::thread::current().id()));
     fs::create_dir_all(&dir).unwrap();
     let input = dir.join("source.mp4");
     fs::write(&input, b"fixture").unwrap();
